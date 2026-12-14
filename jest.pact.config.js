@@ -14,6 +14,7 @@ module.exports = {
     "^https-proxy-agent$": "<rootDir>/__mocks__/https-proxy-agent.js",
     "^uint8array-extras$": "<rootDir>/__mocks__/uint8array-extras.js",
     "^@exodus/bytes(/.*)?$": "<rootDir>/__mocks__/exodus-bytes.js",
+    "^@stellar/stellar-sdk$": "<rootDir>/__mocks__/stellar-sdk.js",
   },
   // Pact mock servers bind to ports — run serially to avoid conflicts
   maxWorkers: 1,
