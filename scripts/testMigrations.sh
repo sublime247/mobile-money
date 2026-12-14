@@ -29,6 +29,7 @@ normalize_dump() {
     skip && /^\\\.$/ { skip=0; next }
     skip { next }
     /^--/ { next }
+    /^\\(un)?restrict / { next }
     /^[[:space:]]*$/ { next }
     { print }
   ' "$in" | LC_ALL=C sort > "$out"
