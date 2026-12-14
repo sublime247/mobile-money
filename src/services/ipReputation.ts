@@ -263,7 +263,6 @@ export function extractClientIp(req: {
   }
   return req.ip ?? "unknown";
 }
-import { LocationMetadata } from "./geolocation";
 
 export interface IPRiskResult {
   isTorExitNode: boolean;
