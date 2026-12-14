@@ -26,5 +26,5 @@
 -- Expected plan: Index Scan/Bitmap Index Scan using
 --   idx_transactions_user_created_status on transactions
 
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_transactions_user_created_status
+CREATE INDEX IF NOT EXISTS idx_transactions_user_created_status
   ON transactions (user_id, created_at DESC, status);

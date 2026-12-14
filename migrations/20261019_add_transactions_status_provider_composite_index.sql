@@ -7,8 +7,8 @@
 -- The CONCURRENTLY keyword allows the index to be built without holding an
 -- AccessShareLock, so production traffic is not blocked during the migration.
 --
--- NOTE: CREATE INDEX CONCURRENTLY cannot run inside an explicit transaction block.
--- The migration runner must execute this file outside BEGIN/COMMIT.
+-- NOTE: transactions is a partitioned table, so CREATE INDEX CONCURRENTLY is
+-- not supported by PostgreSQL on the parent partitioned table.
 --
 -- EXPLAIN ANALYZE validation (run after migration):
 --   EXPLAIN ANALYZE
@@ -20,5 +20,5 @@
 --
 -- Expected plan: Index Scan using idx_transactions_status_created_provider on transactions
 
-CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_transactions_status_created_provider
+CREATE INDEX IF NOT EXISTS idx_transactions_status_created_provider
   ON transactions (status, created_at DESC, provider_id);
