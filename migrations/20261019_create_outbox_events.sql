@@ -41,6 +41,15 @@ CREATE TABLE IF NOT EXISTS outbox_events (
   response_time_ms INTEGER
 );
 
+-- Ensure webhook outbox columns exist when outbox_events was created by 20260928_create_outbox_events.sql
+ALTER TABLE outbox_events
+  ADD COLUMN IF NOT EXISTS merchant_id      UUID,
+  ADD COLUMN IF NOT EXISTS webhook_url      TEXT,
+  ADD COLUMN IF NOT EXISTS delivered_at     TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS last_http_status INTEGER,
+  ADD COLUMN IF NOT EXISTS last_error       TEXT,
+  ADD COLUMN IF NOT EXISTS response_time_ms INTEGER;
+
 -- Primary worker scan: fetch pending/failed events ready for dispatch
 CREATE INDEX IF NOT EXISTS idx_outbox_events_status_next_attempt
   ON outbox_events (status, next_attempt_at)
