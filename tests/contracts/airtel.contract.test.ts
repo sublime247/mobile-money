@@ -361,7 +361,7 @@ describe("Airtel Provider Contract Verification", () => {
   it("validates the expectations of MobileMoneyService against the Airtel Mock Provider", async () => {
     const opts = {
       provider: "AirtelMoneyAPI",
-      providerBaseUrl: \http://localhost:\\,
+      providerBaseUrl: `http://localhost:${PORT}/airtel`,
       pactUrls: [
         path.resolve(__dirname, "../../pacts/MobileMoneyService-AirtelMoneyAPI.json")
       ],
