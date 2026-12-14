@@ -491,9 +491,29 @@ export function createProviderMockApp() {
           transaction: {
             id: req.params.reference,
             status: getAirtelStatus(scenario),
+            message: scenario === "failed" ? "Insufficient funds" : "Transaction successful",
           },
         },
       });
+    },
+  );
+
+  app.post(
+    "/mock/transactions",
+    (req: Request<unknown, unknown, { reference?: string; provider?: string; scenario?: Scenario }>, res: Response) => {
+      const { reference, provider = "airtel", scenario = "success" } = req.body ?? {};
+      if (!reference) {
+        return res.status(400).json({ error: "reference is required" });
+      }
+      transactions.set(reference, {
+        referenceId: reference,
+        provider: provider as MockTransaction["provider"],
+        scenario,
+        amount: 1000,
+        currency: "NGN",
+        createdAt: Date.now(),
+      });
+      return res.json({ ok: true, reference, scenario });
     },
   );
 

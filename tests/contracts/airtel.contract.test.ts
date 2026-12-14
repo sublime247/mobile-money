@@ -370,10 +370,20 @@ describe("Airtel Provider Contract Verification", () => {
           return Promise.resolve("State 'valid Airtel API credentials' setup complete");
         },
         "Airtel transaction is successful": async () => {
-          return Promise.resolve("State 'Airtel transaction is successful' setup complete");
+          await axios.post(`http://localhost:${PORT}/mock/transactions`, {
+            reference: REFERENCE,
+            provider: "airtel",
+            scenario: "success",
+          });
+          return "State 'Airtel transaction is successful' setup complete";
         },
         "Airtel transaction has failed": async () => {
-          return Promise.resolve("State 'Airtel transaction has failed' setup complete");
+          await axios.post(`http://localhost:${PORT}/mock/transactions`, {
+            reference: REFERENCE,
+            provider: "airtel",
+            scenario: "failed",
+          });
+          return "State 'Airtel transaction has failed' setup complete";
         },
         "Airtel disbursement service is available": async () => {
           return Promise.resolve("State 'Airtel disbursement service is available' setup complete");
