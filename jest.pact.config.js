@@ -12,6 +12,7 @@ module.exports = {
   // stub it so importing @pact-foundation/pact works under CJS jest.
   moduleNameMapper: {
     "^https-proxy-agent$": "<rootDir>/__mocks__/https-proxy-agent.js",
+    "^uint8array-extras$": "<rootDir>/__mocks__/uint8array-extras.js",
   },
   // Pact mock servers bind to ports — run serially to avoid conflicts
   maxWorkers: 1,

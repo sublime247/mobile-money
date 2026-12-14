@@ -33,6 +33,7 @@ import "./paths/htlc";
 import "./paths/prices";
 import "./paths/sep38";
 import "./paths/sep30";
+import "./paths/moov";
 
 import { OpenApiGeneratorV3 } from "@asteasolutions/zod-to-openapi";
 import { registry } from "./registry";
