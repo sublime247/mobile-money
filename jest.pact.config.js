@@ -6,8 +6,11 @@ module.exports = {
   roots: ["<rootDir>/tests/pact", "<rootDir>/tests/contracts"],
   testMatch: ["**/*.pact.test.ts", "**/*.contract.test.ts"],
   transform: {
-    "^.+\\.ts$": ["ts-jest", { diagnostics: false }],
+    "^.+\\.[jt]sx?$": ["ts-jest", { diagnostics: false, useESM: true }],
   },
+  transformIgnorePatterns: [
+    "node_modules/(?!(@stellar|@noble|@exodus|uint8array-extras)/)",
+  ],
   // https-proxy-agent is ESM-only and only used by the Verifier's proxy;
   // stub it so importing @pact-foundation/pact works under CJS jest.
   moduleNameMapper: {
