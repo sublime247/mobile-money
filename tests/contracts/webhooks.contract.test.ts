@@ -7,6 +7,8 @@
  * message. The resulting pact files (pacts/) can be verified by the provider.
  */
 import path from "path";
+import express, { NextFunction, Request, Response } from "express";
+import request from "supertest";
 import {
   MessageConsumerPact,
   MatchersV3,
@@ -16,6 +18,36 @@ import {
   MpesaProvider,
   MpesaStkCallbackBody,
 } from "../../src/services/providers/mpesaService";
+import webhookRoutes from "../../src/routes/webhookRoutes";
+import mtnCallbacks from "../../src/routes/mtnCallbacks";
+import {
+  airtelWebhooks,
+  mtnWebhooks,
+  orangeWebhooks,
+} from "./fixtures/providerWebhooks";
+
+// auth, rate limiting and idempotency have their own suites
+const mockPass = (_req: Request, _res: Response, next: NextFunction) => next();
+
+jest.mock("../../src/middleware/ingestRateLimit", () => ({
+  ingestRateLimiter: (req: any, res: any, next: any) => mockPass(req, res, next),
+}));
+jest.mock("../../src/middleware/validateSourceIp", () => ({
+  validateSourceIp: () => (req: any, res: any, next: any) =>
+    mockPass(req, res, next),
+}));
+jest.mock("../../src/middleware/validateWebhookSignature", () => ({
+  validateWebhookSignature: () => (req: any, res: any, next: any) =>
+    mockPass(req, res, next),
+}));
+jest.mock("../../src/middleware/idempotency", () => ({
+  optionalIdempotency: (req: any, res: any, next: any) =>
+    mockPass(req, res, next),
+}));
+jest.mock("../../src/middleware/mtnCallbackSignature", () => ({
+  verifyMtnCallbackSignature: (req: any, res: any, next: any) =>
+    mockPass(req, res, next),
+}));
 
 const { like, regex, integer } = MatchersV3;
 
@@ -173,5 +205,40 @@ describe("Provider webhook contracts", () => {
           expect(result.amount).toBe(1);
         }),
       );
+  });
+});
+
+describe("Provider webhook fixtures against the handlers", () => {
+  const app = express();
+  app.use(express.json());
+  app.use("/webhooks", webhookRoutes);
+  app.use("/mtn", mtnCallbacks);
+
+  const providers = [
+    { name: "Orange", url: "/webhooks/orange/callback", set: orangeWebhooks },
+    { name: "MTN", url: "/mtn/callback", set: mtnWebhooks },
+    { name: "Airtel", url: "/webhooks/airtel/callback", set: airtelWebhooks },
+  ];
+
+  for (const { name, url, set } of providers) {
+    it.each(Object.entries(set))(`${name} accepts the %s payload`, async (_kind, body) => {
+      const res = await request(app).post(url).send(body);
+      expect(res.status).toBe(200);
+      expect(res.body.status).toBe("accepted");
+    });
+
+    it(`${name} tolerates additive provider fields`, async () => {
+      const res = await request(app)
+        .post(url)
+        .send({ ...set.success, newProviderField: { nested: true } });
+      expect(res.status).toBe(200);
+    });
+  }
+
+  it("Orange returns 400 when the reference is missing", async () => {
+    const { reference, ...body } = orangeWebhooks.success;
+    const res = await request(app).post("/webhooks/orange/callback").send(body);
+    expect(res.status).toBe(400);
+    expect(res.body.details[0].path).toBe("reference");
   });
 });
