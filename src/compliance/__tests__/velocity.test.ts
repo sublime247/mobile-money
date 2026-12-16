@@ -2,6 +2,7 @@ import {
   VelocityChecker,
   REPORTING_THRESHOLD,
   STRUCTURING_LOWER_BOUND,
+  WINDOW_MS,
 } from "../velocityChecker";
 
 describe("VelocityChecker Structuring & Smurfing Detection", () => {
@@ -62,5 +63,38 @@ describe("VelocityChecker Structuring & Smurfing Detection", () => {
     expect(txCurrent.allowed).toBe(true);
     expect(txCurrent.status).toBe("approved");
     expect(txCurrent.structuringCount).toBe(1);
+  });
+
+  it("keeps a transaction that sits exactly on the window edge", async () => {
+    const user = "user-window-edge";
+    const now = Date.now();
+    expect(WINDOW_MS).toBe(86_400_000);
+
+    await checker.checkAndRecordTransaction(user, 960, "tx-1", now - WINDOW_MS);
+    await checker.checkAndRecordTransaction(user, 960, "tx-2", now - WINDOW_MS);
+    const third = await checker.checkAndRecordTransaction(user, 960, "tx-3", now);
+
+    expect(third.structuringCount).toBe(3);
+    expect(third.allowed).toBe(false);
+  });
+
+  it("adds up window volume and count", async () => {
+    const user = "user-volume";
+    const now = Date.now();
+
+    await checker.checkAndRecordTransaction(user, 100, "tx-1", now);
+    const second = await checker.checkAndRecordTransaction(user, 200, "tx-2", now);
+
+    expect(second.windowVolume).toBe(300);
+    expect(second.windowCount).toBe(2);
+    expect(second.structuringCount).toBe(0);
+  });
+
+  it("scales the lower bound with a custom threshold", () => {
+    const custom = new VelocityChecker(2000);
+
+    expect(custom.isStructuringAmount(1900)).toBe(true);
+    expect(custom.isStructuringAmount(1899.99)).toBe(false);
+    expect(custom.isStructuringAmount(2000)).toBe(false);
   });
 });
