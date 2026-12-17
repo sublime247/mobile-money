@@ -176,6 +176,71 @@ If deployment fails, collects diagnostic information:
 
 **Failure Behavior**: Deployment failures do not affect the previous working deployment (no automatic rollback needed).
 
+## Pre-Flight Deployment Gate
+
+`scripts/pre-flight.sh` checks the target environment before a release is rolled out. Run it with the
+production environment loaded, **before** `npm run migrate:up` and before starting the new version, and stop
+the rollout if it exits with a non-zero code:
+
+```bash
+npm run preflight && npm run migrate:up
+```
+
+It only reads: it never changes the database or Redis. It needs `bash`, `psql`, `redis-cli` and `curl`.
+
+### Checks
+
+| Check       | Fails when                                                                                                               |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------ |
+| Environment | A required variable is empty or still has a placeholder such as `changeme` or `your-...`. Values are never printed.      |
+| Disk space  | Less than 1024 MB is free.                                                                                               |
+| PostgreSQL  | The database is unreachable, or a pending destructive migration is not approved.                                         |
+| Redis       | `PING` does not return `PONG`, or memory use is 80% or more of `maxmemory` (of system memory if `maxmemory` is not set). |
+| Horizon     | None of the comma-separated `STELLAR_HORIZON_URL` nodes is reachable.                                                    |
+
+Every check runs even if an earlier one fails, and the summary lists all failures.
+
+### Exit codes
+
+| Code | Meaning                                  |
+| ---- | ---------------------------------------- |
+| 0    | All checks passed                        |
+| 1    | At least one check failed; do not deploy |
+| 2    | Invalid option or setting                |
+
+### Approving destructive migrations
+
+A pending migration is destructive if it contains `DROP TABLE`, `DROP COLUMN`, `DROP SCHEMA`, `DROP DATABASE`,
+`DROP MATERIALIZED VIEW`, `TRUNCATE`, `DELETE FROM` or a column type change. SQL comments and `.down.sql` files
+are ignored. This is a text search, so a `DELETE` inside a function body is also reported, and other ways of
+losing data (such as an `UPDATE`) are not.
+
+Review each reported migration, confirm that a recent backup exists, then approve it by name for that run only:
+
+```bash
+PREFLIGHT_APPROVED_MIGRATIONS=20260329_drop_refresh_token_table npm run preflight
+```
+
+Do not store the approval in a permanent environment file. A new, empty database reports the destructive
+migrations in the project's history as pending, so approve them once when you set it up.
+
+### Settings
+
+| Variable                         | Purpose                                                      | Default        |
+| -------------------------------- | ------------------------------------------------------------ | -------------- |
+| `PREFLIGHT_REQUIRED_VARS`        | Space-separated variable names; replaces the default list    | See the script |
+| `PREFLIGHT_APPROVED_MIGRATIONS`  | Comma-separated destructive migrations approved for this run | unset          |
+| `PREFLIGHT_MIN_DISK_MB`          | Minimum free disk space in MB                                | `1024`         |
+| `PREFLIGHT_DISK_PATH`            | Path whose filesystem is checked                             | `.`            |
+| `PREFLIGHT_REDIS_MAX_MEMORY_PCT` | Redis memory use, in percent, at which the check fails       | `80`           |
+| `PREFLIGHT_MIGRATIONS_DIR`       | Migrations directory                                         | `migrations/`  |
+| `PREFLIGHT_TIMEOUT_SECONDS`      | Timeout for each network call                                | `10`           |
+
+### Local developer check
+
+The script's previous behaviour (install, build, test and lockfile check before pushing) is now
+`npm run preflight -- --local`.
+
 ## Container Registry Configuration
 
 ### Setting Up Registry Credentials
