@@ -9,7 +9,7 @@ jest.mock("../../config/redis", () => ({
   redisClient: {
     isOpen: true,
     incr: jest.fn(),
-    pexpire: jest.fn(),
+    pExpire: jest.fn(),
     sendCommand: jest.fn(),
   },
 }));
@@ -17,7 +17,7 @@ jest.mock("../../config/redis", () => ({
 const mockRedisClient = redisClient as unknown as {
   isOpen: boolean;
   incr: jest.Mock;
-  pexpire: jest.Mock;
+  pExpire: jest.Mock;
 };
 
 function buildReq(opts: { apiKey?: string; ip?: string } = {}): Request {
@@ -47,7 +47,7 @@ describe("apiKeyAndIpRateLimiter", () => {
 
   it("allows a request under both the IP and API key limits", async () => {
     mockRedisClient.incr.mockResolvedValue(1);
-    mockRedisClient.pexpire.mockResolvedValue(1);
+    mockRedisClient.pExpire.mockResolvedValue(1);
 
     const req = buildReq({ apiKey: "test-key-123" });
     const res = buildRes();
@@ -61,7 +61,7 @@ describe("apiKeyAndIpRateLimiter", () => {
 
   it("checks the IP limit even when no API key header is present", async () => {
     mockRedisClient.incr.mockResolvedValue(1);
-    mockRedisClient.pexpire.mockResolvedValue(1);
+    mockRedisClient.pExpire.mockResolvedValue(1);
 
     const req = buildReq();
     const res = buildRes();
@@ -77,7 +77,7 @@ describe("apiKeyAndIpRateLimiter", () => {
 
   it("rejects with 429 when the IP limit is exceeded, before checking the API key", async () => {
     mockRedisClient.incr.mockResolvedValue(RATE_LIMIT_CONFIG.IP_LIMIT + 1);
-    mockRedisClient.pexpire.mockResolvedValue(1);
+    mockRedisClient.pExpire.mockResolvedValue(1);
 
     const req = buildReq({ apiKey: "test-key-123" });
     const res = buildRes();
@@ -100,7 +100,7 @@ describe("apiKeyAndIpRateLimiter", () => {
         key.includes("API_KEY") ? RATE_LIMIT_CONFIG.API_KEY_LIMIT + 1 : 1,
       ),
     );
-    mockRedisClient.pexpire.mockResolvedValue(1);
+    mockRedisClient.pExpire.mockResolvedValue(1);
 
     const req = buildReq({ apiKey: "test-key-123" });
     const res = buildRes();
@@ -119,7 +119,7 @@ describe("apiKeyAndIpRateLimiter", () => {
 
   it("sets X-RateLimit-* headers only when an API key is present", async () => {
     mockRedisClient.incr.mockResolvedValue(1);
-    mockRedisClient.pexpire.mockResolvedValue(1);
+    mockRedisClient.pExpire.mockResolvedValue(1);
 
     const reqWithoutKey = buildReq();
     const resWithoutKey = buildRes();
@@ -140,7 +140,7 @@ describe("apiKeyAndIpRateLimiter", () => {
 
   it("falls back to the socket remote address when req.ip is unavailable", async () => {
     mockRedisClient.incr.mockResolvedValue(1);
-    mockRedisClient.pexpire.mockResolvedValue(1);
+    mockRedisClient.pExpire.mockResolvedValue(1);
 
     const req = {
       header: () => undefined,
