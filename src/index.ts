@@ -206,6 +206,10 @@ export const shutdownHandler = createGracefulShutdownHandler({
   disconnectRedis,
   timeoutMs: SHUTDOWN_TIMEOUT_MS,
   onCleanupTimeoutMs: QUEUE_SHUTDOWN_TIMEOUT_MS,
+  onShutdownStart: async () => {
+    const { pauseWorkers } = await import("./queue/worker.js");
+    await pauseWorkers();
+  },
   onCleanup: async () => {
     console.log("[Shutdown] Draining queue resources");
     const { shutdownQueue } = await import("./queue/index.js");

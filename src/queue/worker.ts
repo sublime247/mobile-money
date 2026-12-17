@@ -37,6 +37,7 @@ import logger from "../utils/logger";
 import { amlScreeningService } from "../services/amlScreening";
 
 import { queueOptions } from "./config";
+import { createWorkerDrain } from "../utils/gracefulShutdown";
 import {
   getTransactionWorkerOptions,
   recordJobPickup,
@@ -851,11 +852,22 @@ const providerWorkers: Array<Worker<TransactionJobData, TransactionJobResult>> =
       )
     : [];
 
+const workerDrain = createWorkerDrain(
+  transactionWorker instanceof Worker
+    ? [transactionWorker, ...providerWorkers]
+    : providerWorkers,
+);
+
+export async function pauseWorkers(): Promise<void> {
+  workerAutoscaler?.stop();
+  await workerDrain.pause();
+}
+
 export async function closeWorker(): Promise<void> {
   workerAutoscaler?.stop();
   memoryWatchdog?.stop();
-  await transactionWorker.close();
-  await Promise.all(providerWorkers.map((w) => w.close()));
+  await workerDrain.drain();
+  if (!(transactionWorker instanceof Worker)) await transactionWorker.close();
   if (NATS_QUEUE_ENABLED) {
     await natsManager.close();
   }
@@ -891,3 +903,17 @@ export const memoryWatchdog: MemoryWatchdog | null = shouldStartMemoryWatchdog()
       workers: getDrainableWorkers,
     })
   : null;
+
+// The standalone worker process has no HTTP server to coordinate shutdown.
+if (typeof require !== "undefined" && require.main === module) {
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    process.once(signal, () => {
+      void closeWorker()
+        .then(() => process.exit(0))
+        .catch((err) => {
+          logger.error("Worker shutdown failed:", err);
+          process.exit(1);
+        });
+    });
+  }
+}
