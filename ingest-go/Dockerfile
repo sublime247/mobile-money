@@ -12,10 +12,10 @@ COPY go.mod ./
 RUN go mod download
 
 # Copy source code
-COPY main.go ./
+COPY go.sum *.go ./
 
 # Compile Go binary statically with optimizations
-RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o ingest-go main.go
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o ingest-go .
 
 # =============================================================================
 # Stage 2: Production Runtime - Minimal final image

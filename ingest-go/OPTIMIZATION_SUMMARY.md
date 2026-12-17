@@ -39,10 +39,10 @@
 
 Three new endpoints added for performance monitoring and analysis:
 
-1. **`GET /metrics`**: Real-time memory statistics
+1. **`GET /debug/memory`**: Real-time memory statistics
 
    ```bash
-   curl http://localhost:3002/metrics
+   curl http://localhost:3002/debug/memory
    ```
 
    Returns JSON with:
@@ -152,7 +152,7 @@ SENTRY_DSN=              # Optional error tracking
 
 ```bash
 # Monitor memory metrics during runtime
-watch -n 1 'curl -s http://localhost:3002/metrics | jq .memory.num_gc'
+watch -n 1 'curl -s http://localhost:3002/debug/memory | jq .memory.num_gc'
 
 # Capture heap profile for analysis
 curl http://localhost:3002/pprof?profile=heap > heap.prof
