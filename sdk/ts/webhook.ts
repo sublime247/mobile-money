@@ -27,7 +27,7 @@ export function computeWebhookSignature(
  * @param payload Raw string payload of the webhook request body
  * @param signature Signature header value (`X-Signature` or `X-Momo-Signature`)
  * @param timestamp Timestamp header value (`X-Signature-Timestamp` or `X-Momo-Timestamp`)
- * @param secret Merchant webhook shared secret
+ * @param secret Shared secret, or the old and new secrets while a key is rotating
  * @param options Optional tolerance in seconds and current timestamp override
  * @returns boolean true if signature is valid and within tolerance window
  */
@@ -35,10 +35,11 @@ export function verifyWebhookSignature(
   payload: string,
   signature: string,
   timestamp: string,
-  secret: string,
+  secret: string | readonly string[],
   options: VerifyWebhookSignatureOptions = {},
 ): boolean {
-  if (!signature || !timestamp || !secret) {
+  const secrets = (typeof secret === "string" ? [secret] : secret).filter(Boolean);
+  if (!signature || !timestamp || secrets.length === 0) {
     return false;
   }
 
@@ -58,11 +59,13 @@ export function verifyWebhookSignature(
     return false;
   }
 
-  const expected = Buffer.from(
-    computeWebhookSignature(payload, secret, parsedTimestamp),
-    "hex",
-  );
   const actual = Buffer.from(cleanSignature, "hex");
 
-  return expected.length === actual.length && timingSafeEqual(expected, actual);
+  return secrets.some((candidate) => {
+    const expected = Buffer.from(
+      computeWebhookSignature(payload, candidate, parsedTimestamp),
+      "hex",
+    );
+    return expected.length === actual.length && timingSafeEqual(expected, actual);
+  });
 }

@@ -6,6 +6,10 @@ import {
   InvalidSignatureError,
   computeHmacSha256,
 } from "../src/utils/webhooks.ts";
+import {
+  computeWebhookSignature,
+  verifyWebhookSignature as verifyTimestampedWebhook,
+} from "../ts/webhook.ts";
 
 test("Webhook signature verification test suite (#2509)", async (t) => {
   const secretKey = "whsec_test_secret_key_84930291";
@@ -175,3 +179,27 @@ test("Webhook signature verification test suite (#2509)", async (t) => {
   });
 });
 
+
+test("Webhook verification during secret rotation (#2689)", async (t) => {
+  const payload = JSON.stringify({ event: "payment.success" });
+  const signedAt = 1700000000;
+  const signature = computeWebhookSignature(payload, "whsec_old", signedAt);
+  const verify = (secrets: string[], body = payload, now = signedAt) =>
+    verifyTimestampedWebhook(body, `sha256=${signature}`, String(signedAt), secrets, { now });
+
+  await t.test("accepts a signature made with either secret", () => {
+    assert.strictEqual(verify(["whsec_new", "whsec_old"]), true);
+  });
+
+  await t.test("rejects a tampered body", () => {
+    assert.strictEqual(verify(["whsec_new", "whsec_old"], `${payload} `), false);
+  });
+
+  await t.test("rejects an expired timestamp", () => {
+    assert.strictEqual(verify(["whsec_old"], payload, signedAt + 301), false);
+  });
+
+  await t.test("rejects when no secret is configured", () => {
+    assert.strictEqual(verify([]), false);
+  });
+});
