@@ -299,10 +299,10 @@ resource "aws_codedeploy_app" "app" {
 }
 
 resource "aws_codedeploy_deployment_group" "app" {
-  count            = var.enable_code_deploy ? 1 : 0
-  app_name         = aws_codedeploy_app.app[0].name
+  count                 = var.enable_code_deploy ? 1 : 0
+  app_name              = aws_codedeploy_app.app[0].name
   deployment_group_name = "${var.project}-${var.environment}-codedeploy-group"
-  service_role_arn = aws_iam_role.codedeploy[0].arn
+  service_role_arn      = aws_iam_role.codedeploy[0].arn
 
   deployment_style {
     deployment_type   = "BLUE_GREEN"
@@ -311,7 +311,7 @@ resource "aws_codedeploy_deployment_group" "app" {
 
   blue_green_deployment_config {
     deployment_ready_option {
-      action_on_timeout = "CONTINUE_DEPLOYMENT"
+      action_on_timeout    = "CONTINUE_DEPLOYMENT"
       wait_time_in_minutes = 0
     }
 
@@ -320,7 +320,7 @@ resource "aws_codedeploy_deployment_group" "app" {
     }
 
     terminate_blue_instances_on_deployment_success {
-      action                        = "TERMINATE"
+      action                           = "TERMINATE"
       termination_wait_time_in_minutes = 5
     }
   }
@@ -331,9 +331,9 @@ resource "aws_codedeploy_deployment_group" "app" {
   }
 
   alarm_configuration {
-    enabled                    = true
-    alarms                     = [aws_cloudwatch_metric_alarm.error_rate[0].name]
-    ignore_poll_alarm_failure  = false
+    enabled                   = true
+    alarms                    = [aws_cloudwatch_metric_alarm.error_rate[0].name]
+    ignore_poll_alarm_failure = false
   }
 
   ecs_service {

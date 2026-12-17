@@ -940,9 +940,9 @@ Pre-built manifests in `k8s/` include:
 
 * **Deployment** — 3 replicas, rolling updates, startup/liveness/readiness probes, resource limits
 * **Worker Deployment** — Separate BullMQ worker pods
-* **KEDA Autoscaling** — Scale workers based on queue depth (threshold: 20 jobs, 1–20 replicas)
-* **HPA** — CPU-based horizontal pod autoscaling for the API
-* **PodDisruptionBudget** — Minimum 2 available pods during disruptions
+* **KEDA Autoscaling** — Scale workers on queue depth (target: 20 jobs per replica), CPU and memory (2–20 replicas)
+* **HPA** — CPU- and memory-based horizontal pod autoscaling for the API (2–10 replicas)
+* **PodDisruptionBudget** — API and worker pods are evicted one at a time during disruptions
 * **Helm Chart** — Parameterized deployment in `k8s/helm/`
 
 ```bash

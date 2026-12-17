@@ -16,6 +16,7 @@ output "redis_port" {
 output "redis_connection_url" {
   description = "Redis connection URL for the application"
   value       = "redis://${aws_elasticache_replication_group.main.primary_endpoint_address}:6379"
+  sensitive   = true
 }
 
 output "redis_replication_group_id" {

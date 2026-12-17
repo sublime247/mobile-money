@@ -33,8 +33,9 @@ output "redis_endpoint" {
 }
 
 output "redis_connection_url" {
-  description = "Redis connection URL for the application"
+  description = "Redis connection URL for the application (sensitive)"
   value       = module.redis.redis_connection_url
+  sensitive   = true
 }
 
 # ── ECS ────────────────────────────────────────────────────────────────────

@@ -55,7 +55,7 @@ resource "aws_sns_topic_subscription" "redis_failover_email" {
 }
 
 resource "aws_elasticache_replication_group" "main" {
-  replication_group_id       = "${var.project}-${var.environment}-redis"
+  replication_group_id          = "${var.project}-${var.environment}-redis"
   replication_group_description = "Redis cluster for ${var.project} ${var.environment} with Multi-AZ failover"
 
   # Engine
@@ -105,9 +105,6 @@ resource "aws_elasticache_replication_group" "main" {
     log_type         = "engine-log"
     enabled          = true
   }
-
-  # Automatic failover and failover timeout
-  automatic_failover_enabled = true
 
   # Apply immediately only for non-production environments
   apply_immediately = var.environment != "production"

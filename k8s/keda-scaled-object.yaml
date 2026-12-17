@@ -1,20 +1,20 @@
 ---
-# KEDA ScaledObject — scales the worker Deployment based on BullMQ queue depth.
+# KEDA ScaledObject — autoscaling for the worker Deployment.
 #
-# How it works:
-#   1. KEDA's HTTP scaler polls GET /health/queue/depth every 30 s.
-#   2. It reads `total_depth` from the JSON response.
-#   3. When total_depth > threshold (20 jobs), KEDA adds worker replicas.
-#   4. When the queue drains, replicas scale back to minReplicaCount.
+# KEDA creates and owns a HorizontalPodAutoscaler (mobile-money-worker-hpa) that
+# scales on three metrics; the one asking for the most replicas wins:
+#   1. queue depth — KEDA's metrics-api scaler polls GET /health/queue/depth
+#      every 30 s and reads `total_depth` (target: 20 jobs per replica)
+#   2. CPU utilization
+#   3. memory usage
 #
 # Prerequisites:
-#   - KEDA v2.x installed in the cluster  (kubectl apply -f https://github.com/kedacore/keda/releases/latest/download/keda.yaml)
-#   - keda-add-ons-http installed          (for the http trigger)
-#     OR use the prometheus trigger if Prometheus is already scraping /metrics/queue_depth
+#   - KEDA v2.x   (kubectl apply --server-side -f https://github.com/kedacore/keda/releases/download/v<VERSION>/keda-<VERSION>.yaml)
+#   - metrics-server for the CPU and memory triggers
 #
-# To install KEDA HTTP add-on:
-#   helm repo add kedacore https://kedacore.github.io/charts
-#   helm install http-add-on kedacore/keda-add-ons-http -n keda
+# This must stay the only autoscaler for mobile-money-worker. KEDA's admission
+# webhook rejects a second ScaledObject for the same Deployment, and a separate
+# HPA would fight the one KEDA manages.
 
 apiVersion: keda.sh/v1alpha1
 kind: ScaledObject
@@ -29,32 +29,60 @@ spec:
     kind: Deployment
     name: mobile-money-worker
 
-  # Never scale below 1 replica so there is always a worker ready
-  minReplicaCount: 1
+  # 2 replicas minimum so one worker keeps running during a node drain (pdb.yaml)
+  minReplicaCount: 2
   # Cap at 20 replicas to avoid runaway scaling on burst traffic
   maxReplicaCount: 20
 
-  # Wait 60 s before scaling down to avoid thrashing
-  cooldownPeriod: 60
-  # Poll the scaler every 30 s
+  # Poll the queue depth every 30 s
   pollingInterval: 30
 
+  advanced:
+    horizontalPodAutoscalerConfig:
+      name: mobile-money-worker-hpa
+      behavior:
+        scaleDown:
+          # Wait 5 minutes, then remove at most 2 pods per minute, so bursty
+          # queues do not cause thrashing
+          stabilizationWindowSeconds: 300
+          policies:
+            - type: Pods
+              value: 2
+              periodSeconds: 60
+
   triggers:
-    # ── Primary trigger: HTTP scaler reads queue depth from the app itself ──
+    # ── Queue depth, read from the app itself ──
     - type: metrics-api
       metadata:
-        # Internal service URL — KEDA runs inside the cluster
-        url: "http://mobile-money-service.default.svc.cluster.local:3000/health/queue/depth"
+        # Internal service URL (service port 80 → container port 3000)
+        url: "http://mobile-money-service.default.svc.cluster.local:80/health/queue/depth"
         # JSON path to the depth value in the response
         valueLocation: "total_depth"
-        # Scale up when total_depth exceeds 20 pending jobs per replica
+        # Target number of pending jobs per replica
         targetValue: "20"
 
-    # ── Secondary trigger: Prometheus (if Prometheus is available) ──
-    # Uncomment this block to use Prometheus instead of / in addition to the HTTP trigger.
+    # ── CPU: percentage of the container request ──
+    - type: cpu
+      metricType: Utilization
+      metadata:
+        value: "80"
+
+    # ── Memory: absolute value, about 80% of the 512Mi limit ──
+    - type: memory
+      metricType: AverageValue
+      metadata:
+        value: "400Mi"
+
+    # ── Optional: Prometheus ──
+    # Uncomment if Prometheus scrapes /metrics/queue_depth, and set serverAddress
+    # for your cluster. Use max(), because every API pod reports the same totals.
     # - type: prometheus
     #   metadata:
     #     serverAddress: "http://prometheus-service.monitoring.svc.cluster.local:9090"
-    #     metricName: queue_depth_total
-    #     query: "queue_depth_total"
+    #     query: "max(queue_depth_total)"
     #     threshold: "20"
+    # - type: prometheus
+    #   metadata:
+    #     serverAddress: "http://prometheus-service.monitoring.svc.cluster.local:9090"
+    #     query: "max(queue_latency_ms)"
+    #     threshold: "5000"

@@ -1,6 +1,6 @@
 /**
  * S3 Backup Bucket Configuration (Issue #553)
- * 
+ *
  * Implements:
  * - Encrypted backup storage
  * - 30-day retention with automatic cleanup

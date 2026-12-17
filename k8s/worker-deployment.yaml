@@ -9,8 +9,8 @@ metadata:
   labels:
     app: mobile-money-worker
 spec:
-  # Start with 1 replica; KEDA takes over from here
-  replicas: 1
+  # Start at the autoscaler minimum; KEDA takes over from here
+  replicas: 2
   selector:
     matchLabels:
       app: mobile-money-worker
@@ -67,14 +67,3 @@ spec:
               exec:
                 # Allow in-flight jobs to finish before pod is removed
                 command: ["/bin/sh", "-c", "sleep 10"]
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: mobile-money-worker-pdb
-spec:
-  # Allow KEDA to scale down to 0 but protect against involuntary disruptions
-  minAvailable: 0
-  selector:
-    matchLabels:
-      app: mobile-money-worker
