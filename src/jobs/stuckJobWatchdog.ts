@@ -1,5 +1,6 @@
 import { Queue } from "bullmq";
 import logger from "../utils/logger";
+import { withSingletonLock } from "./jobLock";
 import { transactionQueue } from "../queue/transactionQueue";
 import { deadLetterQueue } from "../queue/dlq";
 import { notifySlackAlert } from "../services/loggers";
@@ -216,7 +217,9 @@ export function startStuckJobWatchdog(
     Number.isFinite(envInterval) ? envInterval! : intervalMs;
 
   watchdogTimer = setInterval(() => {
-    void runStuckJobWatchdog(options).catch((err) => {
+    void withSingletonLock("stuck-job-watchdog", () =>
+      runStuckJobWatchdog(options),
+    ).catch((err) => {
       logger.error("[stuck-watchdog] Scheduled watchdog execution failed:", err);
     });
   }, configuredInterval);

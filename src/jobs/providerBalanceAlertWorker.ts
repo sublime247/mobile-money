@@ -1,4 +1,5 @@
 import logger from "../utils/logger";
+import { withSingletonLock } from "./jobLock";
 import { MTNProvider } from "../services/mobilemoney/providers/mtn";
 import { AirtelService } from "../services/mobilemoney/providers/airtel";
 import { OrangeGuineaProvider } from "../services/mobilemoney/providers/orangeGuinea";
@@ -233,7 +234,9 @@ export function startProviderBalanceMonitoringWorker(
     intervalMs;
 
   workerTimer = setInterval(() => {
-    void runProviderBalanceAlertCheck(options).catch((err) => {
+    void withSingletonLock("provider-balance-monitoring", () =>
+      runProviderBalanceAlertCheck(options),
+    ).catch((err) => {
       logger.error("[provider-balance-worker] Scheduled balance check failed:", err);
     });
   }, interval);
