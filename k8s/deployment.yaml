@@ -31,6 +31,13 @@ spec:
             - sh
             - -c
             - "until pg_isready -h postgres-service -p 5432; do echo waiting for database; sleep 2; done;"
+          resources:
+            requests:
+              cpu: "50m"
+              memory: "32Mi"
+            limits:
+              cpu: "100m"
+              memory: "64Mi"
       containers:
         - name: mobile-money
           image: shantelpeters/mobile-money:latest
@@ -86,13 +93,3 @@ spec:
               exec:
                 # Drain in-flight requests before the pod is removed
                 command: ["/bin/sh", "-c", "sleep 5"]
----
-apiVersion: policy/v1
-kind: PodDisruptionBudget
-metadata:
-  name: mobile-money-pdb
-spec:
-  minAvailable: 2 # always keep at least 2 pods up during voluntary disruptions
-  selector:
-    matchLabels:
-      app: mobile-money

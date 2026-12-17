@@ -1,7 +1,12 @@
+# HorizontalPodAutoscaler for the API. Requires metrics-server.
+# The worker Deployment is scaled by keda-scaled-object.yaml. Do not add a second
+# autoscaler for it: two autoscalers on one Deployment fight each other.
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: mobile-money-hpa
+  labels:
+    app: mobile-money
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
@@ -16,3 +21,31 @@ spec:
         target:
           type: Utilization
           averageUtilization: 80
+    # Absolute value, not a percentage: utilization is measured against the
+    # request (256Mi), which a warm Node.js process can exceed while idle.
+    # 400Mi is about 80% of the 512Mi limit.
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: AverageValue
+          averageValue: 400Mi
+  behavior:
+    scaleUp:
+      # React to spikes at once: double, or add 4 pods, whichever is more
+      stabilizationWindowSeconds: 0
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+      selectPolicy: Max
+    scaleDown:
+      # Wait 5 minutes, then remove at most 1 pod per minute
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 1
+          periodSeconds: 60

@@ -1,0 +1,29 @@
+# PodDisruptionBudgets for voluntary disruptions (node drains, cluster upgrades).
+#
+# maxUnavailable: 1 is used instead of minAvailable so the budget keeps working
+# at any replica count: it never blocks a drain at the minimum of 2 replicas, and
+# it evicts one pod at a time when scaled out. With at least 2 replicas (see
+# hpa.yaml and keda-scaled-object.yaml) one pod always stays available.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mobile-money-pdb
+  labels:
+    app: mobile-money
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: mobile-money
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: mobile-money-worker-pdb
+  labels:
+    app: mobile-money-worker
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: mobile-money-worker
