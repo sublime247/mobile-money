@@ -26,6 +26,9 @@ jobs:
       - name: Audit vulnerability ignore list
         run: npx tsx scripts/security-scan.ts --ignore-audit
 
+      - name: Check environment example drift
+        run: npx tsx scripts/checkEnvDrift.ts
+
       - name: Check OpenAPI Specification Drift
         run: npx tsx scripts/generate-openapi-file.ts --check
 
