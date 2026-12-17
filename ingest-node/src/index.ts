@@ -18,6 +18,8 @@
  *   NATS_ENABLED      — publish to NATS JetStream (default: false)
  *   REDIS_STREAM      — stream key (default: callbacks)
  *   NATS_SUBJECT      — NATS subject (default: callbacks.ingest)
+ *   WEBHOOK_SECRET    — HMAC-SHA256 key; when set, /ingest requires a valid
+ *                       X-Signature or X-Hub-Signature-256 header
  *
  * Redis Connection Pool:
  *   - Maintains 2-20 connections by default
@@ -38,6 +40,7 @@ import {
   collectDefaultMetrics,
 } from "prom-client";
 import fastifyRateLimit from "@fastify/rate-limit";
+import { hasValidSignature } from "./signature";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -50,6 +53,7 @@ const REDIS_ENABLED = process.env.REDIS_ENABLED !== "false";
 const NATS_ENABLED = process.env.NATS_ENABLED === "true";
 const REDIS_STREAM = process.env.REDIS_STREAM || "callbacks";
 const NATS_SUBJECT = process.env.NATS_SUBJECT || "callbacks.ingest";
+const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
 
 // Redis connection pool configuration
 const REDIS_POOL_SIZE = parseInt(process.env.REDIS_POOL_SIZE || "10");
@@ -413,6 +417,29 @@ const app = Fastify({
   trustProxy: true,
 });
 app.register(fastifyRateLimit, { max: 100, timeWindow: 60000 });
+
+// Verify the signature over the exact bytes received, before any JSON parsing.
+if (WEBHOOK_SECRET) {
+  const parseJson = app.getDefaultJsonParser("error", "error");
+  app.removeAllContentTypeParsers();
+  app.addContentTypeParser(
+    "application/json",
+    { parseAs: "buffer" },
+    (req, body, done) => {
+      const raw = body as Buffer;
+      if (!hasValidSignature(raw, req.headers, WEBHOOK_SECRET)) {
+        ingestRequestsTotal.inc({ status_code: "401" });
+        done(Object.assign(new Error("Invalid signature"), { statusCode: 401 }));
+        return;
+      }
+      parseJson(req, raw.toString("utf8"), done);
+    },
+  );
+} else {
+  console.warn(
+    "[ingest-node] WEBHOOK_SECRET not set - signature verification disabled",
+  );
+}
 
 app.post<{ Body: unknown }>("/ingest", async (req, reply) => {
   const requestStart = process.hrtime.bigint();
