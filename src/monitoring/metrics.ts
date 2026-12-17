@@ -1,4 +1,4 @@
-import { Counter, Gauge } from "prom-client";
+import { Counter, Gauge, Histogram } from "prom-client";
 import { parsePhoneNumberFromString } from "libphonenumber-js";
 import { register } from "../utils/metrics";
 
@@ -133,3 +133,19 @@ export function mtnPushOutcome(
   }
   return undefined;
 }
+
+/** Synthetic corridor probes (#2653). */
+export const syntheticProbeDurationSeconds = new Histogram({
+  name: "synthetic_probe_duration_seconds",
+  help: "Latency of synthetic corridor probes",
+  labelNames: ["probe"],
+  buckets: [0.1, 0.25, 0.5, 1, 2.5, 5, 10],
+  registers: [register],
+});
+
+export const syntheticProbeSuccess = new Gauge({
+  name: "synthetic_probe_success",
+  help: "1 when the last synthetic probe succeeded, otherwise 0",
+  labelNames: ["probe"],
+  registers: [register],
+});
