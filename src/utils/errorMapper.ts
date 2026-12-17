@@ -98,16 +98,20 @@ export function mapProviderError(
     return "Unknown Error";
   }
 
-  const code = String(errorCode).trim();
+  // Provider JSON may carry an object here; String() throws when such an
+  // object shadows `toString`.
+  const code = (
+    typeof errorCode === "object"
+      ? JSON.stringify(errorCode)
+      : String(errorCode)
+  ).trim();
 
   if (provider === "mtn" || !provider) {
-    const mapped = MTN_ERROR_MAP[code];
-    if (mapped) return mapped;
+    if (Object.hasOwn(MTN_ERROR_MAP, code)) return MTN_ERROR_MAP[code];
   }
 
   if (provider === "airtel") {
-    const mapped = AIRTEL_ERROR_MAP[code];
-    if (mapped) return mapped;
+    if (Object.hasOwn(AIRTEL_ERROR_MAP, code)) return AIRTEL_ERROR_MAP[code];
   }
 
   UNMAPPED_ERRORS.push({ code, provider, timestamp: new Date().toISOString() });

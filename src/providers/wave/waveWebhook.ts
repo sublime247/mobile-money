@@ -1,5 +1,5 @@
 import { Router, Request, Response, NextFunction } from "express";
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac } from "crypto";
 import { TransactionModel, TransactionStatus } from "../../models/transaction";
 import { StellarService } from "../../services/stellar/stellarService";
 import { withRetry } from "../../services/retry";
@@ -10,6 +10,7 @@ import {
 import { ingestRateLimiter } from "../../middleware/ingestRateLimit";
 import { acquireWaveWebhookIdempotency } from "./waveWebhookIdempotency";
 import logger from "../../utils/logger";
+import { safeCompare } from "../../utils/safeCompare";
 
 const router = Router();
 router.use(ingestRateLimiter);
@@ -58,11 +59,7 @@ export function verifyWaveWebhookSignature(
     .update(payload)
     .digest("hex");
 
-  if (expectedSignature.length !== computedSignature.length) return false;
-  return timingSafeEqual(
-    Buffer.from(expectedSignature),
-    Buffer.from(computedSignature),
-  );
+  return safeCompare(expectedSignature, computedSignature);
 }
 
 export async function verifyWaveWebhookRequest(

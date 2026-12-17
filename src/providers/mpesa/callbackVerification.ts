@@ -16,6 +16,7 @@ import {
   clearSafaricomCertificateCache,
   getSafaricomPublicCertificate,
 } from "./certificate";
+import { safeCompare } from "../../utils/safeCompare";
 
 export const MPESA_CALLBACK_MAX_TIMESTAMP_DRIFT_MS = 5 * 60 * 1000;
 
@@ -159,8 +160,7 @@ export function verifyMpesaCallbackHmac(
   const cleanSignature = stripSignaturePrefix(signature.trim());
   const expected = createHmac("sha256", secret).update(rawBody).digest("hex");
 
-  if (cleanSignature.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(cleanSignature), Buffer.from(expected));
+  return safeCompare(cleanSignature, expected);
 }
 
 export function verifyMpesaInitiatorPassword(

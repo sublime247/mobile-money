@@ -1,7 +1,8 @@
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac } from "crypto";
 import { NextFunction, Request, Response } from "express";
 import { getConfigValue } from "../config/appConfig";
 import { getCurrentRequestIp, logSecurityAnomaly } from "../services/logger";
+import { safeCompare } from "../utils/safeCompare";
 
 interface ProviderConfig {
   name: string;
@@ -62,8 +63,7 @@ function verifyHash(rawBody: Buffer, headerValue: string, secret: string): boole
     ? headerValue.slice(7)
     : headerValue;
 
-  if (incoming.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(incoming), Buffer.from(expected));
+  return safeCompare(incoming, expected);
 }
 
 function logFailure(req: Request, provider: string, reason: string): void {

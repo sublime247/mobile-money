@@ -105,6 +105,16 @@ export type OrangeCiParseResult =
 // ─── Parser ───────────────────────────────────────────────────────────────────
 
 /**
+ * Text of a leaf element. Nested elements parse to objects, which carry no
+ * usable value (and break String() when a child is named `toString`).
+ */
+function scalarText(value: unknown): string {
+  return value === null || typeof value === "object"
+    ? ""
+    : String(value).trim();
+}
+
+/**
  * Parse an Orange CI merchant notification XML body.
  *
  * Expected envelope (field names may vary; we accept both `transactionId`
@@ -149,24 +159,24 @@ export function parseOrangeCiXml(xmlBody: string): OrangeCiParseResult {
   }
 
   // Accept common field-name variations.
-  const transactionId = String(
+  const transactionId = scalarText(
     root["transactionId"] ??
       root["transaction_id"] ??
       root["txnId"] ??
       root["txn_id"] ??
       "",
-  ).trim();
+  );
 
-  const clientReference = String(
+  const clientReference = scalarText(
     root["clientReference"] ??
       root["client_reference"] ??
       root["reference"] ??
       "",
-  ).trim();
+  );
 
-  const rawStatus = String(
+  const rawStatus = scalarText(
     root["status"] ?? root["Status"] ?? "",
-  ).trim();
+  );
 
   if (!transactionId) {
     return { success: false, error: "Missing transactionId in XML payload" };
@@ -183,10 +193,10 @@ export function parseOrangeCiXml(xmlBody: string): OrangeCiParseResult {
     clientReference,
     rawStatus,
     status: mapOrangeCiStatus(rawStatus),
-    amount: root["amount"] !== undefined ? String(root["amount"]).trim() : undefined,
-    currency: root["currency"] !== undefined ? String(root["currency"]).trim() : undefined,
-    msisdn: root["msisdn"] !== undefined ? String(root["msisdn"]).trim() : undefined,
-    message: root["message"] !== undefined ? String(root["message"]).trim() : undefined,
+    amount: root["amount"] !== undefined ? scalarText(root["amount"]) : undefined,
+    currency: root["currency"] !== undefined ? scalarText(root["currency"]) : undefined,
+    msisdn: root["msisdn"] !== undefined ? scalarText(root["msisdn"]) : undefined,
+    message: root["message"] !== undefined ? scalarText(root["message"]) : undefined,
   };
 
   return { success: true, data: notification };

@@ -55,6 +55,13 @@ export const parseStatusFilter = (
     return [];
   }
 
+  // Express yields arrays/objects for repeated or nested query parameters.
+  if (typeof statusParam !== "string") {
+    throw new Error(
+      "Invalid status parameter: expected a comma-separated string",
+    );
+  }
+
   const statuses = statusParam
     .split(",")
     .map((s) => s.trim().toLowerCase())
