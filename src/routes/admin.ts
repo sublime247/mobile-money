@@ -9,6 +9,8 @@ import { generateToken } from "../auth/jwt";
 import {
   updateAdminNotesHandler,
   refundTransactionHandler,
+  sendTransactionKeysetPage,
+  wantsKeysetPagination,
 } from "../controllers/transactionController";
 import {
   DashboardConfig,
@@ -1473,6 +1475,16 @@ router.get(
       const page = Number(req.query.page) || 1;
       const limit = Number(req.query.limit) || 10;
       const reference = req.query.reference as string | undefined;
+
+      // Keyset pagination (#2663): constant-time deep paging for admin search.
+      if (wantsKeysetPagination(req.query as Record<string, unknown>)) {
+        return await sendTransactionKeysetPage(
+          req,
+          res,
+          { limit, filters: reference ? { referenceNumber: reference } : {} },
+          transactionModel,
+        );
+      }
 
       const offset = (page - 1) * limit;
 

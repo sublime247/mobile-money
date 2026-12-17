@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - "migrations/**/*.sql"
+      - "scripts/check-migrations.ts"
 
 jobs:
   check-migrations:
@@ -11,6 +12,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # Full history so origin/<base> exists for the diff below.
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -18,6 +22,11 @@ jobs:
           cache: "npm"
 
       - run: npm ci
+
+      - name: Check down-migration pairing for all migrations
+        env:
+          MIGRATIONS_BASE_REF: origin/${{ github.base_ref }}
+        run: npm run lint:migrations
 
       - name: Lint migration files changed in this PR
         run: |

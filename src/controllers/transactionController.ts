@@ -2,10 +2,15 @@ import logger from "../utils/logger";
 import { NextFunction, Request, Response } from "express";
 import { z } from "zod";
 import {
-  encodeCursor,
-  decodeCursor,
-  buildPaginationMeta,
-} from "../utils/pagination.js";
+  invalidCursorBody,
+  isInvalidCursorError,
+  readKeysetQuery,
+  wantsKeysetPagination,
+} from "../utils/cursor.js";
+import {
+  TransactionService,
+  TransactionPageParams,
+} from "../services/transactionService.js";
 import { StellarService } from "../services/stellar/stellarService";
 import { MobileMoneyService } from "../services/mobilemoney/mobileMoneyService";
 import { maskPhoneNumber } from "../utils/masking";
@@ -66,6 +71,34 @@ const stellarService = new StellarService();
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 const mobileMoneyService = new MobileMoneyService();
 const transactionModel = new TransactionModel();
+
+export { wantsKeysetPagination };
+
+/**
+ * Responds with one keyset page (#2663). Replies 400 `invalid_cursor` for a
+ * malformed or tampered `before`/`after` cursor.
+ */
+export async function sendTransactionKeysetPage(
+  req: Request,
+  res: Response,
+  params: Omit<TransactionPageParams, "before" | "after">,
+  model: TransactionModel = transactionModel,
+) {
+  try {
+    const { before, after } = readKeysetQuery(req.query as Record<string, unknown>);
+    const page = await new TransactionService(model).listTransactionsPage({
+      ...params,
+      before,
+      after,
+    });
+    return res.json(page);
+  } catch (err) {
+    if (isInvalidCursorError(err)) {
+      return res.status(400).json(invalidCursorBody(err));
+    }
+    throw err;
+  }
+}
 
 async function addTransactionJob(
   data: TransactionJobData,
@@ -162,8 +195,6 @@ export const getTransactionHistoryHandler = async (
       endDate,
       offset = "0",
       limit = "20",
-      before,
-      after,
       // Advanced Filters
       minAmount,
       maxAmount,
@@ -220,64 +251,18 @@ export const getTransactionHistoryHandler = async (
     };
 
     // Database Queries
-    // Cursor-based pagination takes priority when `before` or `after` is present.
-    // Falls back to offset-based for legacy clients that omit cursor params.
     let transactions = [] as any[];
     let total: number | undefined;
 
-    if (before || after) {
-      // Validate and decode the cursor so the model receives typed values.
-      let cursorOptions: { before?: string; after?: string } = {};
-      try {
-        if (after) {
-          decodeCursor(after as string); // validate — throws on malformed input
-          cursorOptions = { after: after as string };
-        } else if (before) {
-          decodeCursor(before as string);
-          cursorOptions = { before: before as string };
-        }
-      } catch (cursorErr: any) {
-        throw createError(
-          ERROR_CODES.INVALID_INPUT,
-          "Invalid pagination cursor",
-          { error: cursorErr.message },
-        );
-      }
-
-      const direction: "forward" | "backward" = before ? "backward" : "forward";
-
-      // Fetch limit+1 rows so we can detect whether another page exists.
-      const rows = await transactionModel.list(
-        limitNum + 1,
-        0, // offset is unused with cursor pagination
-        startDate as string | undefined,
-        endDate as string | undefined,
+    // Keyset pagination (#2663): signed (created_at, id) cursors via
+    // `before` / `after`, or `pagination=keyset` for the first page.
+    // Offset paging stays as a fallback for older clients.
+    if (wantsKeysetPagination(req.query as Record<string, unknown>)) {
+      return await sendTransactionKeysetPage(req, res, {
+        limit: limitNum,
+        startDate: startDate as string | undefined,
+        endDate: endDate as string | undefined,
         filters,
-        cursorOptions,
-      );
-
-      // buildPaginationMeta trims the sentinel row and reverses for backward pages.
-      const hasPrevPage = Boolean(after); // if we used `after`, a prev page exists
-      const paginationMeta = buildPaginationMeta(
-        rows,
-        limitNum,
-        direction,
-        hasPrevPage,
-      );
-
-      transactions = rows.slice(0, limitNum);
-      if (direction === "backward") transactions.reverse();
-
-      return res.json({
-        data: transactions,
-        pagination: {
-          limit: limitNum,
-          next_cursor: paginationMeta.next_cursor,
-          prev_cursor: paginationMeta.prev_cursor,
-          has_next: paginationMeta.has_next,
-          has_prev: paginationMeta.has_prev,
-          count: paginationMeta.count,
-        },
       });
     }
 
@@ -1323,6 +1308,18 @@ export const listTransactionsHandler = async (req: Request, res: Response) => {
       limit: 50,
       offset: 0,
     };
+
+    if (wantsKeysetPagination(req.query as Record<string, unknown>)) {
+      return await sendTransactionKeysetPage(req, res, {
+        limit: filters.limit,
+        startDate: filters.startDate,
+        endDate: filters.endDate,
+        filters: {
+          statuses: filters.statuses?.length ? filters.statuses : undefined,
+          referenceNumber: filters.reference,
+        },
+      });
+    }
 
     let results: any[];
     let total: number;

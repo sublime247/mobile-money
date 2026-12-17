@@ -50,14 +50,26 @@ import { withJobTrace } from "../queue/jobTracing";
 import { runKycRetentionPurgeJob } from "./kycRetentionPurgeJob";
 import { runRiskTierRecalculationJob } from "./riskTierRecalculationJob";
 import { runStellarBalanceMonitorJob } from "./stellarBalanceMonitorJob";
+import { withSingletonLock } from "./jobLock";
 
-interface JobConfig {
+export { withSingletonLock } from "./jobLock";
+
+export interface JobConfig {
   name: string;
   schedule: string;
   handler: () => Promise<void>;
   /** IANA timezone for the cron expression (defaults to the server timezone). */
   timezone?: string;
+  /**
+   * Singleton lock TTL (#2664). Only bounds how long a crashed replica can
+   * block the job; set it above the job's worst-case runtime. Defaults to
+   * JOB_LOCK_DEFAULT_TTL_MS (5 minutes).
+   */
+  lockTtlMs?: number;
 }
+
+const MINUTE_MS = 60_000;
+const HOUR_MS = 60 * MINUTE_MS;
 
 const JOBS: JobConfig[] = [
   {
@@ -104,18 +116,21 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "fee-bump",
+    lockTtlMs: MINUTE_MS,
     // Every 30 seconds - monitors and bumps fees for stuck transactions
     schedule: process.env.FEE_BUMP_CRON || "*/30 * * * * *",
     handler: runFeeBumpJob,
   },
   {
     name: "pending-fee-bump-watchdog",
+    lockTtlMs: MINUTE_MS,
     // Every 15 seconds - wraps mempool transactions older than 60 seconds
     schedule: process.env.PENDING_FEE_BUMP_CRON || "*/15 * * * * *",
     handler: () => runFeeBumpWatchdogOnce().then(() => undefined),
   },
   {
     name: "sep31-fee-bump",
+    lockTtlMs: MINUTE_MS,
     // Every 30 seconds - bumps fees for stuck SEP-31 transactions
     schedule: process.env.SEP31_FEE_BUMP_CRON || "*/30 * * * * *",
     handler: runSep31FeeBumpJob,
@@ -198,6 +213,7 @@ const JOBS: JobConfig[] = [
     ? [
         {
           name: "index-reindex",
+          lockTtlMs: 2 * HOUR_MS,
           // Daily at 3:00 AM by default - reindexes bloated indexes during low traffic
           schedule: INDEX_REINDEX_CRON,
           handler: runIndexReindexJob,
@@ -239,18 +255,21 @@ const JOBS: JobConfig[] = [
   },
   {
     name: "database-backup",
+    lockTtlMs: 2 * HOUR_MS,
     // Daily at 2:00 AM
     schedule: process.env.DATABASE_BACKUP_CRON || "0 2 * * *",
     handler: runDatabaseBackupJob,
   },
   {
     name: "database-backup-verify",
+    lockTtlMs: HOUR_MS,
     // Daily at 3:00 AM
     schedule: process.env.DATABASE_BACKUP_VERIFY_CRON || "0 3 * * *",
     handler: runDatabaseBackupVerifyJob,
   },
   {
     name: "vacuum-analyze",
+    lockTtlMs: HOUR_MS,
     // Every 6 hours at UTC 00:00, 06:00, 12:00 and 18:00 (#2481).
     schedule: process.env.VACUUM_ANALYZE_CRON || "0 */6 * * *",
     timezone: "UTC",
@@ -375,22 +394,29 @@ const JOBS: JobConfig[] = [
   },
 ];
 
-async function runJob(job: JobConfig): Promise<void> {
-  console.log(`[${job.name}] Starting job`);
+export async function runJob(job: JobConfig): Promise<void> {
   try {
-    // Wrap every scheduled job in an OTel span so cron-driven work shows up in
-    // the same trace waterfall as HTTP-triggered activity.
-    await withJobTrace(
-      `scheduler.${job.name}`,
-      undefined,
-      () => job.handler(),
-      {
-        "job.name": job.name,
-        "job.schedule": job.schedule,
-        "job.source": "cron",
+    // Only one replica runs each tick: the others find the lock held and skip.
+    const outcome = await withSingletonLock(
+      job.name,
+      async () => {
+        console.log(`[${job.name}] Starting job`);
+        // Wrap every scheduled job in an OTel span so cron-driven work shows up in
+        // the same trace waterfall as HTTP-triggered activity.
+        await withJobTrace(
+          `scheduler.${job.name}`,
+          undefined,
+          () => job.handler(),
+          {
+            "job.name": job.name,
+            "job.schedule": job.schedule,
+            "job.source": "cron",
+          },
+        );
       },
+      { ttlMs: job.lockTtlMs },
     );
-    console.log(`[${job.name}] Completed`);
+    if (outcome.ran) console.log(`[${job.name}] Completed`);
   } catch (err) {
     logger.error(`[${job.name}] Failed:`, err);
   }

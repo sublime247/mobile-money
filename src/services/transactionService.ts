@@ -1,6 +1,46 @@
 import logger from "../utils/logger.js";
-import { TransactionModel, TransactionStatus } from "../models/transaction.js";
-import { queryWrite } from "../config/database.js";
+import {
+  TransactionModel,
+  TransactionStatus,
+  TransactionListFilters,
+  TransactionRow,
+  Transaction,
+  TRANSACTION_SELECT_COLUMNS,
+  mapTransactionRow,
+} from "../models/transaction.js";
+import { queryRead, queryWrite } from "../config/database.js";
+import { decodeCursor, encodeCursor } from "../utils/cursor.js";
+
+export const KEYSET_MAX_LIMIT = 100;
+
+export interface TransactionPageParams {
+  limit?: number;
+  /** Signed cursor: return rows newer than this position. */
+  before?: string;
+  /** Signed cursor: return rows older than this position. */
+  after?: string;
+  startDate?: string;
+  endDate?: string;
+  filters?: TransactionListFilters;
+}
+
+export interface TransactionPage {
+  data: Transaction[];
+  pagination: {
+    limit: number;
+    count: number;
+    next_cursor: string | null;
+    prev_cursor: string | null;
+    has_next: boolean;
+    has_prev: boolean;
+  };
+}
+
+/**
+ * `created_at` as Postgres renders it, with microseconds. The cursor must hold
+ * this exact value: a JS Date would truncate to milliseconds.
+ */
+const CURSOR_TS_SQL = `to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.US') AS "__cursorTs"`;
 
 export const MIN_WITHDRAWAL_AMOUNT = 1;
 
@@ -9,6 +49,85 @@ export class TransactionService {
 
   async findByUserId(userId: string) {
     return await this.txModel.findByUserId(userId);
+  }
+
+  // ============================================================================
+  // KEYSET PAGINATION — issue #2663
+  // Pages are ordered newest first by (created_at DESC, id DESC). Each page
+  // seeks from a signed (created_at, id) cursor instead of using OFFSET, so
+  // deep pages cost the same as the first and rows inserted while paging
+  // never shift, skip or repeat older rows.
+  // ============================================================================
+
+  /**
+   * @throws InvalidCursorError when `before`/`after` is malformed or tampered with.
+   */
+  async listTransactionsPage(params: TransactionPageParams): Promise<TransactionPage> {
+    const limit = Math.min(
+      Math.max(Math.trunc(params.limit ?? 20) || 20, 1),
+      KEYSET_MAX_LIMIT,
+    );
+    const { before, after } = params;
+    if (before !== undefined && after !== undefined) {
+      throw new Error("Use either before or after cursor, not both");
+    }
+    const backward = before !== undefined;
+    const cursor =
+      before !== undefined ? decodeCursor(before) : after !== undefined ? decodeCursor(after) : null;
+
+    const { whereSql, params: sqlParams } = this.txModel.buildListWhere(
+      params.startDate,
+      params.endDate,
+      params.filters ?? {},
+    );
+    const values: unknown[] = [...sqlParams];
+    let seek = "";
+    if (cursor) {
+      values.push(cursor.createdAt, cursor.id);
+      seek = ` AND (created_at, id) ${backward ? ">" : "<"} ($${values.length - 1}::timestamp, $${values.length})`;
+    }
+    values.push(limit + 1);
+    const order = backward ? "ASC" : "DESC";
+
+    const result = await queryRead<TransactionRow & { __cursorTs: string }>(
+      `SELECT ${TRANSACTION_SELECT_COLUMNS}, ${CURSOR_TS_SQL}
+         FROM transactions
+        WHERE ${whereSql}${seek}
+        ORDER BY created_at ${order}, id ${order}
+        LIMIT $${values.length}`,
+      values,
+    );
+
+    const hasMore = result.rows.length > limit;
+    const rows = result.rows.slice(0, limit);
+    if (backward) rows.reverse(); // always return newest first
+
+    const cursorOf = (row: { __cursorTs: string; id: string }) =>
+      encodeCursor({ createdAt: row.__cursorTs, id: String(row.id) });
+    const first = rows[0];
+    const last = rows[rows.length - 1];
+
+    // Going forward, older rows remain when the page over-fetched; newer rows
+    // exist whenever we started from a cursor. Backward is the mirror image.
+    const hasNext = backward ? true : hasMore;
+    const hasPrev = backward ? hasMore : cursor !== null;
+
+    return {
+      data: rows
+        .map((row) => {
+          const { __cursorTs: _ts, ...rest } = row;
+          return mapTransactionRow(rest as TransactionRow);
+        })
+        .filter((tx): tx is Transaction => tx !== null),
+      pagination: {
+        limit,
+        count: rows.length,
+        next_cursor: hasNext ? (last ? cursorOf(last) : (before ?? null)) : null,
+        prev_cursor: hasPrev ? (first ? cursorOf(first) : (after ?? null)) : null,
+        has_next: hasNext,
+        has_prev: hasPrev,
+      },
+    };
   }
 
   // ============================================================================
