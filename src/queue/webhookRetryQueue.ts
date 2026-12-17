@@ -7,6 +7,7 @@ import {
 import logger from "../utils/logger";
 import { queueOptions } from "./config";
 import { buildWebhookRetryJobOptions } from "./webhookQueue";
+import { injectTraceContext } from "./jobTracing";
 
 export const WEBHOOK_RETRY_QUEUE_NAME = "webhook-callback-retries";
 
@@ -29,7 +30,7 @@ export async function enqueueWebhookRetry(
   data: WebhookRetryJobData,
 ): Promise<void> {
   // Full-jitter exponential backoff (#2563) — see ./webhookQueue.ts.
-  await webhookRetryQueue.add("deliver", data, {
+  await webhookRetryQueue.add("deliver", injectTraceContext(data), {
     ...buildWebhookRetryJobOptions(),
     removeOnComplete: { count: 200, age: 7 * 24 * 3600 },
     removeOnFail: { count: 500, age: 30 * 24 * 3600 },

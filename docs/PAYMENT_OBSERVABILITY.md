@@ -20,3 +20,16 @@ checks use the bundled local GeoIP data. The payment denylist resides in
 `src/config/compliance.ts`. Payment IP checks rely on Express's trusted
 proxy configuration, so `TRUST_PROXY` must match the deployment's network
 topology. Production rejects payments whose IP cannot be geolocated.
+
+## Metric label dimensions
+
+Every label value creates a separate time series, so labels must come from a
+small, fixed set. Approved dimensions include `provider`, `status`,
+`status_code`, `method`, `route` (the route pattern, never the raw path),
+`country`, `currency`, `asset`, `chain`, `operation`, `type`, `error_type`,
+`pool`, `node`, `role`, `queue`, `stage`, `step`, `tier` and `result`.
+
+Identifiers such as `userId`, `txHash`, `ip` and `msisdn` are banned. Outside
+production, registering a metric with one of them throws; the list is
+`UNBOUNDED_LABELS` in `src/monitoring/cardinalityGuard.ts`. Put identifiers in
+logs or trace attributes instead.
