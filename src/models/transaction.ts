@@ -102,7 +102,7 @@ const MAX_TAGS = 10;
 const TAG_REGEX = /^[a-z0-9-]+$/;
 const MAX_METADATA_BYTES = 10240;
 
-const TRANSACTION_SELECT_COLUMNS = `
+export const TRANSACTION_SELECT_COLUMNS = `
   id,
   reference_number AS "referenceNumber",
   provider_reference AS "providerReference",
@@ -336,7 +336,7 @@ export const ALLOWED_STATUS_TRANSITIONS: Record<
 };
 
 export class TransactionModel {
-  private buildListWhere(
+  buildListWhere(
     startDate?: string,
     endDate?: string,
     filters: TransactionListFilters = {},
