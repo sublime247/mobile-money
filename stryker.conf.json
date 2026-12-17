@@ -10,7 +10,8 @@
   "disableTypeChecks": true,
   "mutate": [
     "src/services/transactionService.ts",
-    "src/services/feeService.ts"
+    "src/services/feeService.ts",
+    "src/compliance/velocityChecker.ts"
   ],
   "ignorePatterns": [
     "dist",

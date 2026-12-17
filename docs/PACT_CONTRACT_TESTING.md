@@ -411,6 +411,14 @@ Expected body.status to match "SUCCESSFUL" but got "SUCCESS"
 - **Quarterly**: Verify contracts with provider teams
 - **On API changes**: Update contracts immediately
 
+### Webhook Fixtures
+
+Callback fixtures live in `tests/contracts/fixtures/providerWebhooks.ts`.
+
+- Change a fixture only to match a payload the provider has actually sent or documented.
+- Keep success, failed, pending and duplicate cases for every provider.
+- New optional fields are additive. Renaming or removing a field needs a handler change in the same pull request.
+
 ## Metrics & Success Criteria
 
 ### High Confidence in Mocks

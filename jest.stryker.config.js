@@ -19,6 +19,7 @@ module.exports = {
   testMatch: [
     "<rootDir>/src/services/__tests__/transactionService.test.ts",
     "<rootDir>/src/services/__tests__/feeService.test.ts",
+    "<rootDir>/src/compliance/__tests__/velocity.test.ts",
   ],
   transform: {
     "^.+\\.ts$": [

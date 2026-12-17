@@ -174,3 +174,14 @@ Skip:
 - Type definitions (`*.d.ts`)
 - Entry point (`src/index.ts`)
 - Build output (`dist/**/*`)
+
+## Mutation Testing
+
+Stryker mutates `transactionService.ts`, `feeService.ts` and `velocityChecker.ts` (see `stryker.conf.json`).
+
+```bash
+npm run test:mutation:dry   # checks the setup
+npm run test:mutation       # full run, report in reports/mutation/
+```
+
+Target score is 80% and the build breaks under 70%. A measured baseline has not been recorded yet; add it here after the first full run.
