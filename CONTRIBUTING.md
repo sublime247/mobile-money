@@ -499,6 +499,23 @@ npm update package-name
 npm update
 ```
 
+## 🧹 Test Cleanup
+
+A test file must leave nothing open, so that Jest can exit without `--forceExit`.
+
+- Close what you open in `afterAll`: HTTP servers, sockets, database pools and
+  Redis clients. `WebSocketManager.close()` does not close the HTTP server it was
+  given, so close that too.
+- Modules that start a timer when imported must call `.unref()` on it. Timers you
+  start later need a `stop()` that calls `clearInterval`, and the test calls it.
+- Restore fake timers with `jest.useRealTimers()` in `afterEach`.
+
+To find what is still open: `npx jest path/to/file.test.ts --detectOpenHandles`.
+
+Fixed so far: `src/middleware/rateLimit.ts` and `src/middleware/ingestRateLimit.ts`
+(import-time intervals), `tests/websocket.test.ts` and
+`src/tests/security/websocketPen.test.ts` (HTTP server left listening).
+
 ## 🎨 UI/UX Guidelines
 
 When adding user-facing features:

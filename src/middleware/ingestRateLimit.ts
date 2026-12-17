@@ -136,7 +136,7 @@ setInterval(() => {
   for (const [k, v] of fallbackStore) {
     if (v.lastRefill < cutoff) fallbackStore.delete(k);
   }
-}, 60_000);
+}, 60_000).unref?.();
 
 // ---------------------------------------------------------------------------
 // Key derivation
