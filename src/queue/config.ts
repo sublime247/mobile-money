@@ -76,8 +76,8 @@ function envRateLimitMaxPerSec(provider: string): number | null {
 /**
  * Dynamically resolves rate limits matching a telecom provider's speed
  * capabilities. Resolution order (first match wins):
- *   1. `<PROVIDER>_RATE_LIMIT_MAX_PER_SEC` env var (limiter.max only;
- *      duration is fixed at 1000ms and concurrency keeps the static default)
+ *   1. `<PROVIDER>_RATE_LIMIT_MAX_PER_SEC` (limiter.max, duration fixed at
+ *      1000ms) and `<PROVIDER>_WORKER_CONCURRENCY` env vars, each on its own
  *   2. The static `telecomProviderLimits` table above
  *   3. `telecomProviderLimits.DEFAULT`
  */
@@ -86,11 +86,14 @@ export function getTelecomProviderLimits(provider?: string): ProviderRateLimit {
   const base = telecomProviderLimits[activeProvider] || telecomProviderLimits.DEFAULT;
 
   const envMax = envRateLimitMaxPerSec(activeProvider);
-  if (envMax === null) return base;
+  const envConcurrency = parsePositiveInt(
+    process.env[`${activeProvider}_WORKER_CONCURRENCY`],
+  );
+  if (envMax === null && envConcurrency === null) return base;
 
   return {
-    ...base,
-    limiter: { max: envMax, duration: 1000 },
+    concurrency: envConcurrency ?? base.concurrency,
+    limiter: envMax === null ? base.limiter : { max: envMax, duration: 1000 },
   };
 }
 
