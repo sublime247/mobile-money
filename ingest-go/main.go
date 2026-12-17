@@ -343,6 +343,10 @@ func handleIngest(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	eventsReceived.Add(1)
+	start := time.Now()
+	defer func() { ingestLatency.observe(time.Since(start).Seconds()) }()
+
 	payload, err := parseCallbackPayload(ctx.PostBody())
 	if err != nil {
 		ctx.SetStatusCode(fasthttp.StatusBadRequest)
@@ -365,6 +369,7 @@ func handleIngest(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	eventsPublished.Add(1)
 	ctx.SetStatusCode(fasthttp.StatusAccepted)
 	fmt.Fprintf(ctx, `{"status":"accepted","reference":%q}`, payload.Reference)
 }
@@ -464,7 +469,13 @@ func router(ctx *fasthttp.RequestCtx) {
 		handleIngest(ctx)
 	case "/health":
 		handleHealth(ctx)
+	case "/healthz":
+		handleHealthz(ctx)
+	case "/readyz":
+		handleReadyz(ctx)
 	case "/metrics":
+		handlePrometheus(ctx)
+	case "/debug/memory":
 		handleMetrics(ctx)
 	case "/pprof":
 		handlePprof(ctx)

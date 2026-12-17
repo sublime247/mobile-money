@@ -3,6 +3,7 @@ import { getStellarServer } from "../../config/stellar";
 import {
   getEventSyncCursor,
   setEventSyncCursor,
+  advanceEventSyncCheckpoint,
   INITIAL_SYNC_CURSOR,
 } from "../../database/eventSyncStateRepository";
 
@@ -88,7 +89,15 @@ export class LedgerEventSync {
 
       const lastRecord = records[records.length - 1];
       cursor = lastRecord.paging_token ?? cursor;
-      await setEventSyncCursor(this.streamKey, cursor);
+      if (lastRecord.ledger_attr) {
+        await advanceEventSyncCheckpoint(
+          this.streamKey,
+          cursor,
+          lastRecord.ledger_attr,
+        );
+      } else {
+        await setEventSyncCursor(this.streamKey, cursor);
+      }
       pages++;
 
       // A short page means we have caught up to the tip of the ledger.

@@ -1,9 +1,9 @@
 import { startEventSubscription } from "../escrowEventSubscriber";
-import { insertEscrowEvent } from "../../../database/escrowEventRepository";
+import { recordEscrowEvent } from "../../../database/escrowEventRepository";
 import { LedgerEventSync } from "../ledgerEventSync";
 
 jest.mock("../../../database/escrowEventRepository", () => ({
-  insertEscrowEvent: jest.fn(),
+  recordEscrowEvent: jest.fn(),
 }));
 
 jest.mock("../ledgerEventSync", () => ({
@@ -16,8 +16,8 @@ jest.mock("../ledgerEventSync", () => ({
   })),
 }));
 
-const mockInsert = insertEscrowEvent as jest.MockedFunction<
-  typeof insertEscrowEvent
+const mockRecord = recordEscrowEvent as jest.MockedFunction<
+  typeof recordEscrowEvent
 >;
 
 const CONTRACT_ID = "CA_ESCROW";
@@ -66,7 +66,11 @@ describe("escrowEventSubscriber (chunked sync refactor, #1857)", () => {
       operation: any,
     ) => Promise<void>;
 
-    const tx = { hash: "txhash1", ledger_seq: 42 };
+    const tx = { hash: "txhash1", ledger_seq: 42, paging_token: "42-1" };
+    const checkpoint = {
+      streamKey: `escrow:${CONTRACT_ID}`,
+      pagingToken: "42-1",
+    };
 
     await handler(
       tx,
@@ -76,20 +80,30 @@ describe("escrowEventSubscriber (chunked sync refactor, #1857)", () => {
     // non lock/release event name – ignored
     await handler(tx, op({ type: "transfer" }));
 
-    expect(mockInsert).toHaveBeenCalledTimes(2);
-    expect(mockInsert).toHaveBeenNthCalledWith(1, {
-      tx_hash: "txhash1",
-      ledger: 42,
-      event_type: "lock",
-      payload: { escrowId: "e1", amount: "10" },
-      created_at: expect.any(Date),
-    });
-    expect(mockInsert).toHaveBeenNthCalledWith(2, {
-      tx_hash: "txhash1",
-      ledger: 42,
-      event_type: "release",
-      payload: { escrowId: "e1" },
-      created_at: expect.any(Date),
-    });
+    expect(mockRecord).toHaveBeenCalledTimes(2);
+    expect(mockRecord).toHaveBeenNthCalledWith(
+      1,
+      {
+        tx_hash: "txhash1",
+        event_index: 0,
+        ledger: 42,
+        event_type: "lock",
+        payload: { escrowId: "e1", amount: "10" },
+        created_at: expect.any(Date),
+      },
+      checkpoint,
+    );
+    expect(mockRecord).toHaveBeenNthCalledWith(
+      2,
+      {
+        tx_hash: "txhash1",
+        event_index: 0,
+        ledger: 42,
+        event_type: "release",
+        payload: { escrowId: "e1" },
+        created_at: expect.any(Date),
+      },
+      checkpoint,
+    );
   });
 });

@@ -10,7 +10,7 @@
 
 ### ✅ Profile memory allocations
 
-- Added `/metrics` endpoint for real-time memory stats
+- Added `/debug/memory` endpoint for real-time memory stats
 - Added `/pprof` endpoint for heap, goroutine, and alloc profiles
 - Integrated `runtime/pprof` for performance analysis
 
@@ -56,7 +56,7 @@
 
 ### 5. Profiling Infrastructure ✅
 
-- `/metrics` endpoint: Runtime memory statistics
+- `/debug/memory` endpoint: Runtime memory statistics
 - `/pprof?profile=<type>` endpoint: Heap/goroutine/allocs profiles
 - Integrated `runtime` and `runtime/pprof` packages
 
@@ -160,7 +160,7 @@ SENTRY_DSN= # Optional
 
 ### New Endpoints
 
-- `GET /metrics` - Memory statistics
+- `GET /debug/memory` - Memory statistics
 - `GET /pprof?profile=heap|goroutine|allocs` - Profiling data
 - `POST /ingest` - Existing (optimized)
 - `GET /health` - Existing
@@ -209,7 +209,7 @@ SENTRY_DSN= # Optional
 3. **Monitor Profiling**
 
    ```bash
-   curl http://localhost:3002/metrics | jq .memory
+   curl http://localhost:3002/debug/memory | jq .memory
    ```
 
 4. **Load Testing**
