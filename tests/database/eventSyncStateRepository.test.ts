@@ -8,6 +8,7 @@ import {
   getEventSyncCursor,
   setEventSyncCursor,
   getStaleEventSyncStreams,
+  advanceEventSyncCheckpoint,
   INITIAL_SYNC_CURSOR,
 } from "../../src/database/eventSyncStateRepository";
 
@@ -60,6 +61,21 @@ describe("setEventSyncCursor", () => {
       "new-stream",
       "now",
     ]);
+  });
+});
+
+describe("advanceEventSyncCheckpoint", () => {
+  it("only moves the checkpoint to the same or a newer ledger", async () => {
+    mockPoolQuery.mockResolvedValueOnce({ rows: [] });
+
+    await advanceEventSyncCheckpoint("escrow-events", "200-1", 200);
+
+    expect(mockPoolQuery).toHaveBeenCalledWith(
+      expect.stringContaining(
+        "WHERE event_sync_state.last_ledger <= EXCLUDED.last_ledger",
+      ),
+      ["escrow-events", "200-1", 200],
+    );
   });
 });
 
