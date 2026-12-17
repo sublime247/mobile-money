@@ -22,6 +22,7 @@ module.exports = {
     native: () => ({ code: "XLM", isNative: () => true }),
   },
   Keypair: {
+    fromPublicKey: (publicKey) => ({ publicKey: () => publicKey }),
     fromSecret: () => ({ publicKey: () => "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF" }),
     random: () => ({
       publicKey: () => "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",

@@ -200,6 +200,8 @@ paths:
                 $ref: "#/components/schemas/DepositResponse"
         "400":
           $ref: "#/components/responses/400BadRequest"
+        "401":
+          $ref: "#/components/responses/401Unauthorized"
 
   /sep24/transactions/withdraw/interactive:
     post:
@@ -223,6 +225,8 @@ paths:
                 $ref: "#/components/schemas/DepositResponse"
         "400":
           $ref: "#/components/responses/400BadRequest"
+        "401":
+          $ref: "#/components/responses/401Unauthorized"
 
   /sep24/transaction:
     get:

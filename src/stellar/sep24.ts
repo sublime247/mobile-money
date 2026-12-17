@@ -1,6 +1,7 @@
 import logger from "../utils/logger";
 import { Router, Request, Response, NextFunction } from "express";
 import { sep24RateLimiter } from "../middleware/rateLimit";
+import { requireSep24Auth } from "../middleware/sep24Auth";
 import { v4 as uuidv4 } from "uuid";
 import { Transaction, Keypair, StrKey, Memo } from "@stellar/stellar-sdk";
 import {
@@ -32,6 +33,13 @@ import {
   renderSep24ExpiredSessionPage,
 } from "../services/sep24InteractivePage";
 import { getConfigValue } from "../config/appConfig";
+import {
+  DepositFeeBreakdown,
+  ProviderFeeRates,
+  calculateDepositFee,
+  parseProviderFees,
+  validateDepositLimits,
+} from "../services/feeCalculator";
 import {
   OrangeQrCodeGenerator,
   renderOrangeMoneyQrSection,
@@ -130,6 +138,8 @@ export interface DepositRequest {
   success_url?: string;
   failure_url?: string;
   sep9_fields?: Record<string, string>;
+  /** Mobile money provider slug, used to preview provider-specific fees. */
+  provider?: string;
   /**
    * Voucher code authorizing a Vodafone Cash Ghana collection instead of a
    * USSD PIN prompt (#1961). Ignored by every other provider.
@@ -154,6 +164,8 @@ export interface WithdrawRequest {
 }
 
 export interface InteractiveFlowResponse {
+  /** Required by SEP-24; wallets use it to decide to open `url`. */
+  type: "interactive_customer_info_needed";
   url: string;
   id: string;
   /** Upfront fee breakdown for interactive deposits only. */
@@ -170,6 +182,15 @@ export const setSep24TransactionStore = (
   store: Sep24TransactionStore,
 ): void => {
   transactionStore = store;
+};
+
+/**
+ * Drops all in-memory SEP-24 state. Lets tests and the Pact provider
+ * verification start each provider state clean; durable storage is untouched.
+ */
+export const resetSep24State = (): void => {
+  transactions.clear();
+  activeTransactionsPerAccount.clear();
 };
 
 /**
@@ -291,6 +312,7 @@ export const getSep24Info = (): Sep24InfoResponse => {
 export const generateInteractiveUrl = async (
   request: DepositRequest | WithdrawRequest,
   kind: "deposit" | "withdrawal",
+  feePreview?: InteractiveFeePreview,
 ): Promise<InteractiveFlowResponse> => {
   const config = getSep24Config();
   const transactionId = uuidv4();
@@ -344,6 +366,13 @@ export const generateInteractiveUrl = async (
     params.append("voucher_code", request.voucher_code);
   }
 
+  if (feePreview) {
+    params.append("fee_fixed", String(feePreview.fee_fixed));
+    params.append("fee_percent", String(feePreview.fee_percent));
+    params.append("fee_amount", String(feePreview.fee_amount));
+    params.append("net_amount", String(feePreview.net_amount));
+  }
+
   const callbackUrl = `${config.webAuthDomain}/sep24/callback/${transactionId}`;
   params.append("callback", callbackUrl);
 
@@ -362,6 +391,7 @@ export const generateInteractiveUrl = async (
     await persistTransaction(transaction);
 
     return {
+      type: "interactive_customer_info_needed",
       url: signedUrl,
       id: transactionId,
       ...(feePreview ? { fee_preview: feePreview } : {}),
@@ -402,7 +432,11 @@ export const initiateDeposit = async (
   }
   if (!request.account || !isValidStellarPublicKey(request.account))
     throw new Error("Invalid address");
-  return generateInteractiveUrl(request, "deposit");
+  return generateInteractiveUrl(
+    request,
+    "deposit",
+    calculateDepositFee({ amount, asset, provider: request.provider }),
+  );
 };
 
 export const initiateWithdrawal = async (
@@ -889,8 +923,8 @@ const withdrawHandler = async (
   }
 };
 
-sep24Router.post("/deposit", sep24Limiter, depositHandler);
-sep24Router.post("/withdraw", sep24Limiter, withdrawHandler);
+sep24Router.post("/deposit", requireSep24Auth, sep24Limiter, depositHandler);
+sep24Router.post("/withdraw", requireSep24Auth, sep24Limiter, withdrawHandler);
 
 /**
  * GET /sep24/interactive/deposit
@@ -996,27 +1030,31 @@ sep24Router.post(
 // Canonical SEP-24 paths.
 sep24Router.post(
   "/transactions/deposit/interactive",
+  requireSep24Auth,
   sep24Limiter,
   depositHandler,
 );
 sep24Router.post(
   "/transactions/withdraw/interactive",
+  requireSep24Auth,
   sep24Limiter,
   withdrawHandler,
 );
 
 const transactionModel = new TransactionModel();
 
-sep24Router.get("/transaction", async (req: Request, res: Response) => {
+sep24Router.get("/transaction", async (req: Request, res: Response, next: NextFunction) => {
   const { id, stellar_transaction_id, external_transaction_id } = req.query;
   const txId = (id ||
     stellar_transaction_id ||
     external_transaction_id) as string;
 
   if (!txId) {
-    throw createError(ERROR_CODES.INVALID_INPUT, "Missing id", {
-      error: "Missing id",
-    });
+    return next(
+      createError(ERROR_CODES.INVALID_INPUT, "Missing id", {
+        error: "Missing id",
+      }),
+    );
   }
 
   let transaction = getTransaction(txId);
@@ -1055,9 +1093,11 @@ sep24Router.get("/transaction", async (req: Request, res: Response) => {
   }
 
   if (!transaction) {
-    throw createError(ERROR_CODES.NOT_FOUND, "Not found", {
-      error: "Not found",
-    });
+    return next(
+      createError(ERROR_CODES.NOT_FOUND, "Not found", {
+        error: "Not found",
+      }),
+    );
   }
 
   const formatRFC3339 = (dateStr?: string) => {

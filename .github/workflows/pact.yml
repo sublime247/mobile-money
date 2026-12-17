@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - "tests/pact/**"
+      - "tests/contracts/**"
+      - "src/stellar/sep24.ts"
+      - "src/middleware/sep24Auth.ts"
       - "src/stellar/sep38.ts"
       - "src/services/sep38/**"
       - "src/services/sep38Service.ts"
@@ -28,6 +31,9 @@ jobs:
 
       - name: Run Pact consumer tests
         run: npm run test:pact
+
+      - name: Verify providers against the generated pacts
+        run: npm run test:pact:verify
 
       - name: Upload Pact contract artifacts
         if: always()
