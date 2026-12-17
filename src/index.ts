@@ -72,6 +72,7 @@ import {
 } from "./middleware/timeout";
 import { requireAuth } from "./middleware/auth";
 import { responseTime } from "./middleware/responseTime";
+import { jsonDepthGuard } from "./middleware/jsonDepthGuard";
 import { requestId } from "./middleware/requestId";
 import { correlationIdMiddleware } from "./middleware/correlationId";
 import { readReplicaRoutingMiddleware } from "./middleware/readReplicaRouting";
@@ -257,6 +258,8 @@ app.use(
     extended: true,
   }),
 );
+// Before anything that walks the body recursively.
+app.use(jsonDepthGuard());
 app.use(sanitizationMiddleware);
 // app.use(rateLimitMiddleware);
 app.use(responseTime);
