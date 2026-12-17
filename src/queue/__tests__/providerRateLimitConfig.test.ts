@@ -52,6 +52,14 @@ describe("getTelecomProviderLimits (#2277 env var overrides)", () => {
     );
   });
 
+  it("ORANGE_WORKER_CONCURRENCY overrides Orange concurrency only", () => {
+    process.env.ORANGE_WORKER_CONCURRENCY = "2";
+    expect(getTelecomProviderLimits("orange").concurrency).toBe(2);
+    expect(getTelecomProviderLimits("mtn").concurrency).toBe(
+      telecomProviderLimits.MTN.concurrency,
+    );
+  });
+
   it("falls back to DEFAULT for an unrecognized provider", () => {
     const limits = getTelecomProviderLimits("some-unknown-provider");
     expect(limits).toEqual(telecomProviderLimits.DEFAULT);

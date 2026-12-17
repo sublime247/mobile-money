@@ -3,6 +3,12 @@ import { Histogram } from "prom-client";
 import { register } from "../utils/metrics";
 import { reportCriticalAlert } from "../monitoring/alertManager";
 import logger from "../utils/logger";
+import {
+  syntheticProbeDurationSeconds,
+  syntheticProbeSuccess,
+} from "../monitoring/metrics";
+
+const TESTNET_PASSPHRASE = "Test SDF Network ; September 2015";
 
 export interface SyntheticProbeResult {
   depositTransactionId: string;
@@ -170,10 +176,86 @@ export const syntheticProbeWorker = new SyntheticProbeWorker(
   (amount, network) => createHttpSyntheticProbeExecutor()(amount, network),
 );
 
+async function probe(
+  name: "quote" | "sep10",
+  url: URL,
+  check: (body: any) => boolean,
+): Promise<boolean> {
+  const stop = syntheticProbeDurationSeconds.startTimer({ probe: name });
+  let ok = false;
+  try {
+    // GET only: nothing is signed or submitted, so no funds can move.
+    const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+    ok = response.ok && check(await response.json());
+  } catch (error) {
+    logger.warn(`[SyntheticProbe] ${name} probe failed: ${String(error)}`);
+  }
+  stop();
+  syntheticProbeSuccess.set({ probe: name }, ok ? 1 : 0);
+  return ok;
+}
+
+/** Probes a SEP-38 quote and a SEP-10 challenge, whichever are configured. */
+export async function runCorridorProbes(): Promise<void> {
+  const {
+    SYNTHETIC_QUOTE_URL: quoteUrl,
+    SYNTHETIC_SEP10_URL: sep10Url,
+    SYNTHETIC_PROBE_ACCOUNT: account,
+  } = process.env;
+
+  if (quoteUrl) {
+    await probe("quote", new URL(quoteUrl), (body) => Boolean(body));
+  }
+  if (sep10Url && account) {
+    const url = new URL(sep10Url);
+    url.searchParams.set("account", account);
+    await probe(
+      "sep10",
+      url,
+      (body) =>
+        Boolean(body?.transaction) &&
+        body.network_passphrase === TESTNET_PASSPHRASE,
+    );
+  }
+}
+
+let corridorTask: ScheduledTask | null = null;
+
+function startCorridorProbes(): boolean {
+  if (corridorTask) return true;
+  const {
+    SYNTHETIC_PROBE_ENABLED,
+    STELLAR_NETWORK,
+    SYNTHETIC_QUOTE_URL,
+    SYNTHETIC_SEP10_URL,
+  } = process.env;
+  if (
+    SYNTHETIC_PROBE_ENABLED !== "true" ||
+    STELLAR_NETWORK !== "testnet" ||
+    !(SYNTHETIC_QUOTE_URL || SYNTHETIC_SEP10_URL)
+  ) {
+    return false;
+  }
+  const run = () => {
+    void runCorridorProbes().catch((error) =>
+      logger.error(`[SyntheticProbe] Corridor probes failed: ${String(error)}`),
+    );
+  };
+  corridorTask = cron.schedule(
+    process.env.SYNTHETIC_PROBE_SCHEDULE || "*/5 * * * *",
+    run,
+  );
+  run();
+  return true;
+}
+
 export function startSyntheticProbeWorker(): boolean {
-  return syntheticProbeWorker.start();
+  const corridor = startCorridorProbes();
+  return syntheticProbeWorker.start() || corridor;
 }
 
 export function stopSyntheticProbeWorker(): void {
+  corridorTask?.stop();
+  corridorTask = null;
   syntheticProbeWorker.stop();
 }

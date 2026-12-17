@@ -133,11 +133,8 @@ export async function isTransactionConfirmed(hash: string): Promise<boolean> {
     return true;
   } catch (error: any) {
     if (error?.response?.status === 404) return false;
-    logger.warn(
-      { transaction_hash: hash, err: error?.message ?? String(error) },
-      "Could not verify Stellar transaction confirmation",
-    );
-    return false;
+    // Unknown is not "unconfirmed": bumping here could double pay the fee.
+    throw error;
   }
 }
 
@@ -186,7 +183,9 @@ export async function runFeeBumpWatchdogOnce(
   const isConfirmed = options.isConfirmed ?? isTransactionConfirmed;
   const bumpFee = options.bumpFee ?? createFeeBumpForPendingTransaction;
   const maxFee =
-    options.maxFee ?? getFeeBumpConfig().maxFeePerTransaction;
+    options.maxFee ??
+    (Number(process.env.MAX_FEE_BUMP_STROOPS) ||
+      getFeeBumpConfig().maxFeePerTransaction);
   const submit = options.submit ?? submitTransaction;
   const onBumped = options.onBumped ?? persistFeeBump;
 
@@ -263,6 +262,11 @@ export async function runFeeBumpWatchdogOnce(
         multiplier: decision.multiplier,
         maxFee,
       });
+      // The original may have landed while the bump was being built.
+      if (await isConfirmed(record.hash)) {
+        result.confirmed += 1;
+        continue;
+      }
       const submission = await submit(bump.envelope);
       if (!submission.success) {
         throw new Error(submission.error ?? "Fee bump submission failed");
