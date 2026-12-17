@@ -1,3 +1,4 @@
+import jwt from "jsonwebtoken";
 import request from "supertest";
 import express from "express";
 import { Keypair } from "@stellar/stellar-sdk";
@@ -15,8 +16,8 @@ jest.mock("../../src/services/stellar/webhooks", () => ({
 // Mock TransactionModel to prevent Redis connection hangs during tests
 jest.mock("../../src/models/transaction", () => ({
   TransactionModel: jest.fn().mockImplementation(() => ({
-    findById: jest.fn().mockResolvedValue(null)
-  }))
+    findById: jest.fn().mockResolvedValue(null),
+  })),
 }));
 
 import sep24Router from "../../src/stellar/sep24";
@@ -34,6 +35,11 @@ function createTestApp() {
 }
 
 const app = createTestApp();
+
+const authorization = `Bearer ${jwt.sign(
+  { sub: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN" },
+  process.env.JWT_SECRET as string,
+)}`;
 
 describe("SEP-24 Interactive Flow", () => {
   let txId: string;
@@ -55,7 +61,10 @@ describe("SEP-24 Interactive Flow", () => {
       failure_url: "https://example.com/failure",
     };
 
-    const res = await request(app).post("/sep24/deposit").send(payload);
+    const res = await request(app)
+      .post("/sep24/deposit")
+      .set("Authorization", authorization)
+      .send(payload);
     expect(res.status).toBe(200);
     expect(res.body).toHaveProperty("id");
     expect(res.body).toHaveProperty("url");
@@ -66,7 +75,10 @@ describe("SEP-24 Interactive Flow", () => {
     expect(txId).toBeTruthy();
     const res = await request(app).get(`/sep24/transaction?id=${txId}`);
     expect(res.status).toBe(200);
-    expect(res.body.transaction).toHaveProperty("status", "pending_user_transfer_start");
+    expect(res.body.transaction).toHaveProperty(
+      "status",
+      "pending_user_transfer_start",
+    );
   });
 
   it("POST /sep24/callback/:id completed updates status and returns redirect", async () => {
@@ -88,13 +100,16 @@ describe("SEP-24 Interactive Flow", () => {
   });
 
   it("POST /sep24/callback/:id failed updates status and return failure redirect", async () => {
-    const createRes = await request(app).post("/sep24/deposit").send({
-      asset_code: "XLM",
-      amount: "12",
-      account: testAccount,
-      success_url: "https://example.com/success",
-      failure_url: "https://example.com/failure",
-    });
+    const createRes = await request(app)
+      .post("/sep24/deposit")
+      .set("Authorization", authorization)
+      .send({
+        asset_code: "XLM",
+        amount: "12",
+        account: testAccount,
+        success_url: "https://example.com/success",
+        failure_url: "https://example.com/failure",
+      });
 
     expect(createRes.status).toBe(200);
     const newTxId = createRes.body.id;

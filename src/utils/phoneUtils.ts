@@ -127,6 +127,14 @@ export const PROVIDER_PHONE_FORMATS: Record<
 };
 
 /**
+ * Renders untrusted input for an error message. Plain interpolation throws a
+ * TypeError for JSON bodies that shadow `toString`, e.g. `{"toString": []}`.
+ */
+function describeInput(value: unknown): string {
+  return typeof value === "string" ? value : String(JSON.stringify(value));
+}
+
+/**
  * Flexible phone number parser that gracefully accepts raw user inputs
  * including spaces, dashes, parentheses, missing '+' prefixes, and leading trunk '00'.
  */
@@ -223,7 +231,7 @@ export function formatPhoneNumber(
 ): string {
   const parsed = parseFlexiblePhoneNumber(phoneNumber, defaultRegion);
   if (!parsed || !parsed.isValid()) {
-    throw new Error(`Invalid phone number: ${phoneNumber}`);
+    throw new Error(`Invalid phone number: ${describeInput(phoneNumber)}`);
   }
 
   switch (format) {
@@ -286,15 +294,19 @@ export function validatePhoneProviderMatch(
     return { valid: false, error: "Phone number is required" };
   }
   if (typeof provider !== "string" || !provider.trim()) {
-    return { valid: false, error: `Unsupported provider: ${provider}` };
+    return { valid: false, error: `Unsupported provider: ${describeInput(provider)}` };
   }
 
   const sanitized = phoneNumber.replace(/^\+/, "").replace(/\D/g, "");
   const targetProvider = provider.toLowerCase().trim() as MobileProvider;
 
-  const prefixes = PROVIDER_PREFIXES[targetProvider];
+  // Own-property check: names such as "constructor" must not resolve to
+  // members inherited from Object.prototype.
+  const prefixes = Object.hasOwn(PROVIDER_PREFIXES, targetProvider)
+    ? PROVIDER_PREFIXES[targetProvider]
+    : undefined;
   if (!prefixes) {
-    return { valid: false, error: `Unsupported provider: ${provider}` };
+    return { valid: false, error: `Unsupported provider: ${describeInput(provider)}` };
   }
 
   let isMatch = prefixes.some((prefix) => sanitized.startsWith(prefix));
@@ -366,14 +378,14 @@ export function normalizeCemacWaemuE164(
 ): string {
   if (!CEMAC_WAEMU_REGION_SET.has(region)) {
     throw new Error(
-      `Unsupported region for CEMAC/WAEMU E.164 normalization: ${region}`,
+      `Unsupported region for CEMAC/WAEMU E.164 normalization: ${describeInput(region)}`,
     );
   }
 
   const parsed = parseFlexiblePhoneNumber(phoneNumber, region);
   if (!parsed || !parsed.isValid() || parsed.country !== region) {
     throw new Error(
-      `Invalid phone number for region ${region}: ${phoneNumber}`,
+      `Invalid phone number for region ${region}: ${describeInput(phoneNumber)}`,
     );
   }
 
@@ -392,20 +404,22 @@ export function formatPhoneForProvider(
   countryOverride?: CountryCode,
 ): string {
   if (typeof provider !== "string") {
-    throw new Error(`Unsupported provider: ${provider}`);
+    throw new Error(`Unsupported provider: ${describeInput(provider)}`);
   }
 
   const targetProvider = provider.toLowerCase().trim() as MobileProvider;
-  const config = PROVIDER_PHONE_FORMATS[targetProvider];
+  const config = Object.hasOwn(PROVIDER_PHONE_FORMATS, targetProvider)
+    ? PROVIDER_PHONE_FORMATS[targetProvider]
+    : undefined;
 
   if (!config) {
-    throw new Error(`Unsupported provider: ${provider}`);
+    throw new Error(`Unsupported provider: ${describeInput(provider)}`);
   }
 
   const region = countryOverride || config.defaultRegion;
   const parsed = parseFlexiblePhoneNumber(phoneNumber, region);
   if (!parsed || !parsed.isValid()) {
-    throw new Error(`Invalid phone number for ${provider}: ${phoneNumber}`);
+    throw new Error(`Invalid phone number for ${provider}: ${describeInput(phoneNumber)}`);
   }
 
   return config.output === "national" ? parsed.nationalNumber : parsed.number;

@@ -12,7 +12,15 @@
  * Redis and PostgreSQL are replaced by in-memory fakes so the suite needs no
  * infrastructure; the fakes honour the same contracts as the real
  * `OutboxStore` / BullMQ `add()` (including `jobId` de-duplication).
+ *
+ * The second suite covers the HTTP surface during an outage: health probes,
+ * rate limiters and cache wrappers run on the real node-redis client against
+ * an in-process server that can refuse connections or stop answering.
  */
+
+process.env.REDIS_COMMAND_TIMEOUT_MS = "150";
+// Horizon is informational for readiness; keep the probe off the network.
+process.env.STELLAR_HORIZON_URL = "http://127.0.0.1:1";
 
 jest.mock("../../src/utils/logger", () => ({
   __esModule: true,
@@ -21,8 +29,20 @@ jest.mock("../../src/utils/logger", () => ({
 
 jest.mock("../../src/config/database", () => ({
   queryWrite: jest.fn(),
+  pool: { query: jest.fn().mockResolvedValue({ rows: [{ "?column?": 1 }] }) },
+  getReplicaPoolStatus: jest.fn(() => []),
 }));
 
+// tests/jest.setup.ts stubs Redis globally; this suite needs the real client.
+jest.mock("redis", () => jest.requireActual("redis"));
+jest.mock("../../src/config/redis", () =>
+  jest.requireActual("../../src/config/redis"),
+);
+
+import express, { Express, Request, Response } from "express";
+import request from "supertest";
+import type { LayeredCache } from "../../src/services/layeredCache";
+import { FakeRedisServer } from "./fakeRedisServer";
 import {
   drainTransactionOutbox,
   enqueueWithOutboxFallback,
@@ -414,5 +434,204 @@ describe("Chaos: Redis connection failure during transaction processing", () => 
     ])("does not treat %p as a Redis outage", (err) => {
       expect(isRedisUnavailableError(err)).toBe(false);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+
+describe("Chaos: HTTP behaviour while Redis is unavailable", () => {
+  const server = new FakeRedisServer();
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+
+  let app: Express;
+  let redisConfig: typeof import("../../src/config/redis");
+  let cache: LayeredCache;
+
+  const waitFor = async (condition: () => boolean) => {
+    const deadline = Date.now() + 8_000;
+    while (!condition()) {
+      if (Date.now() > deadline) throw new Error("waitFor timed out");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  };
+  const isReady = () => redisConfig.redisClient.isReady;
+
+  const outages = [
+    {
+      name: "refuses connections (ECONNREFUSED)",
+      begin: async () => {
+        await server.stop();
+        await waitFor(() => !isReady());
+      },
+      end: () => server.start(),
+    },
+    {
+      name: "accepts commands but never answers (command timeout)",
+      begin: async () => {
+        server.hanging = true;
+      },
+      end: async () => {
+        server.hanging = false;
+        // Unanswered commands stay in flight on this connection; a real
+        // recovery comes with a new one.
+        await server.stop();
+        await waitFor(() => !isReady());
+        await server.start();
+      },
+    },
+  ];
+
+  beforeAll(async () => {
+    process.on("unhandledRejection", onUnhandled);
+    jest.spyOn(console, "log").mockImplementation(() => undefined);
+    jest.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    await server.start();
+    process.env.REDIS_URL = server.url;
+
+    // Required late: the client reads REDIS_URL when the module loads.
+    /* eslint-disable @typescript-eslint/no-require-imports */
+    redisConfig = require("../../src/config/redis");
+    const healthRoutes = require("../../src/routes/health").default;
+    const { sep24RateLimiter } = require("../../src/middleware/rateLimit");
+    const {
+      createTokenBucketRateLimiter,
+    } = require("../../src/middleware/rateLimitRedis");
+    const {
+      slidingRateLimiter,
+    } = require("../../src/middleware/slidingRateLimiter");
+    cache = require("../../src/services/layeredCache").layeredCache;
+    /* eslint-enable @typescript-eslint/no-require-imports */
+    await redisConfig.connectRedis();
+
+    const ok = (_req: Request, res: Response) => res.json({ ok: true });
+    app = express();
+    app.use(healthRoutes);
+    app.get("/plain", ok);
+    app.get(
+      "/limited/token-bucket",
+      createTokenBucketRateLimiter({
+        keyPrefix: "chaos",
+        capacity: 1_000,
+        refillPerSecond: 1_000,
+      }),
+      ok,
+    );
+    app.get(
+      "/limited/sliding",
+      slidingRateLimiter({
+        windowMs: 60_000,
+        authenticatedLimit: 1_000,
+        anonymousLimit: 1_000,
+      }),
+      ok,
+    );
+    app.get(
+      "/limited/fixed-window",
+      (req, _res, next) => {
+        (req as Request & { user?: unknown }).user = { id: "chaos-user" };
+        next();
+      },
+      sep24RateLimiter,
+      ok,
+    );
+    app.get("/cached", async (_req, res) => {
+      const hit = await cache.get("chaos:never-stored");
+      await cache.set("chaos:stored", { n: 1 }, 60);
+      res.json({ hit });
+    });
+  }, 60_000);
+
+  afterAll(async () => {
+    redisConfig.redisClient.destroy();
+    await server.stop();
+    process.off("unhandledRejection", onUnhandled);
+    jest.restoreAllMocks();
+  });
+
+  const ROUTES = [
+    "/plain",
+    "/limited/token-bucket",
+    "/limited/sliding",
+    "/limited/fixed-window",
+    "/cached",
+  ];
+
+  const expectHealthy = async () => {
+    const ready = await request(app).get("/health/ready");
+    expect(ready.body.components.redis.status).toBe("up");
+    expect(ready.status).toBe(200);
+  };
+
+  it("is ready and serves every route while Redis is healthy", async () => {
+    await expectHealthy();
+    server.received.length = 0;
+    for (const route of ROUTES) {
+      expect((await request(app).get(route)).status).toBe(200);
+    }
+    // Proves the limiters really talk to Redis, so the outage runs below
+    // exercise their failure paths.
+    expect(server.received).toEqual(
+      expect.arrayContaining(["EVAL", "EXEC", "INCR", "PEXPIRE", "SETEX"]),
+    );
+  });
+
+  describe.each(outages)("when Redis $name", ({ begin, end }) => {
+    beforeAll(begin, 15_000);
+
+    it("reports not ready (503) but stays alive (200)", async () => {
+      const [ready, live] = await Promise.all([
+        request(app).get("/health/ready"),
+        request(app).get("/health/live"),
+      ]);
+
+      expect(ready.status).toBe(503);
+      expect(ready.body).toMatchObject({
+        status: "unready",
+        components: { database: { status: "up" }, redis: { status: "down" } },
+      });
+      expect(live.status).toBe(200);
+    });
+
+    it.each(ROUTES)("keeps serving %s without hanging", async (route) => {
+      const startedAt = Date.now();
+      const responses = await Promise.all(
+        Array.from({ length: 5 }, () => request(app).get(route)),
+      );
+
+      expect(responses.map((r) => r.status)).toEqual(Array(5).fill(200));
+      expect(Date.now() - startedAt).toBeLessThan(4_000);
+    });
+
+    it("falls back to local values in the cache wrappers", async () => {
+      const { redisClient } = redisConfig;
+      await expect(redisClient.set("chaos:key", "local")).resolves.toBe("OK");
+      await expect(redisClient.get("chaos:key")).resolves.toBe("local");
+      await expect(redisClient.del("chaos:key")).resolves.toBe(1);
+      await expect(redisClient.get("chaos:key")).resolves.toBeNull();
+
+      await cache.set("chaos:layered", { n: 1 }, 60);
+      await expect(cache.get("chaos:layered")).resolves.toEqual({ n: 1 });
+      await expect(cache.del("chaos:layered")).resolves.toBeUndefined();
+    });
+
+    it("becomes ready again once Redis is back, with nothing unhandled", async () => {
+      await end();
+      await waitFor(isReady);
+
+      await expectHealthy();
+      await redisConfig.redisClient.set("chaos:recovered", "yes");
+      await expect(redisConfig.redisClient.get("chaos:recovered")).resolves.toBe(
+        "yes",
+      );
+      for (const route of ROUTES) {
+        expect((await request(app).get(route)).status).toBe(200);
+      }
+
+      // Let late rejections from abandoned commands surface.
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(unhandled).toEqual([]);
+    }, 15_000);
   });
 });

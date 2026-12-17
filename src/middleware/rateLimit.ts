@@ -77,7 +77,7 @@ async function checkRateLimit(
 
     // Set expiry on first request in this window
     if (countNum === 1) {
-      await redisClient.pexpire(key, windowMs);
+      await redisClient.pExpire(key, windowMs);
     }
 
     const allowed = countNum <= limit;

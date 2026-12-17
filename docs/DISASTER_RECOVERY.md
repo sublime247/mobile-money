@@ -266,6 +266,36 @@ After a Redis wipe:
    (`src/jobs/scheduler.ts`, started from `src/index.ts`) only runs while the
    API container is up.
 
+### Degraded behavior while Redis is unavailable
+
+A Redis outage degrades the API; it does not take it down. Every command on
+the shared client is bounded by `REDIS_COMMAND_TIMEOUT_MS` (default `1000`),
+and commands fail immediately while the client is disconnected.
+
+| Area | Redis refuses connections | Redis accepts but does not answer |
+| ---- | ------------------------- | --------------------------------- |
+| `/health/live` | `200` | `200` |
+| `/health/ready` | `503`, `redis: down` | `503` after the command timeout |
+| SEP and public token-bucket limiters | Per-instance in-memory buckets | Same, after `RATE_LIMIT_REDIS_TIMEOUT_MS` (default `50`) |
+| SEP-12/24/31, API key and export limiters | Per-instance in-memory windows | Same, after the command timeout |
+| Sliding-window limiter | Fails open | Fails open after the command timeout |
+| Cache (`LayeredCache`, `redisClient.get/set/del`) | In-process values, otherwise a miss | Same, after the command timeout |
+| New transactions | Stored in the PostgreSQL outbox, replayed later | Same |
+
+What this means for operators:
+
+* Orchestrators should restart on `/health/live` and route on `/health/ready`.
+  Restarting pods does not fix a Redis outage.
+* Limits are per instance during the outage, so the effective limit is
+  multiplied by the number of replicas.
+* Cached values can differ between instances until Redis is back.
+
+Recovery is automatic: the client reconnects with backoff (up to 3 seconds
+between attempts, at most 100 attempts) and `/health/ready` returns to `200`.
+Restart the application if the outage outlasted those attempts.
+
+`tests/chaos/redisFailure.chaos.test.ts` verifies this behavior.
+
 ## Full environment rebuild
 
 Order matters; do not start the application before its dependencies are ready.

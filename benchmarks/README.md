@@ -17,36 +17,73 @@ The k6 suite benchmarks high-throughput callback ingestion services (`ingest-nod
 | Script | Purpose |
 | ------ | ------- |
 | `k6-bench.js` | Baseline constant-arrival-rate throughput (1k/5k/10k RPS) |
-| `k6-quote-load.js` | Quote calculation under high concurrency (200 VUs, 60s) |
+| `k6-quote-load.js` | Quote and transaction status bursts at 500 RPS |
 | `scenarios/smoke.js` | Quick 5-VU sanity check before full runs |
 | `scenarios/peak-day-spike.js` | 30-min realistic peak-day traffic curve |
 | `scenarios/stress.js` | Breaking-point ramp beyond peak load |
 
 ---
 
-## k6 Quote Calculation Load Test — `k6-quote-load.js` (#2168)
+## k6 Quote & Transaction Status Bursts — `k6-quote-load.js`
 
-Benchmarks real-time FX rate calculation and quote generation across multiple currency pairs under high concurrency.
+Holds **500 RPS** across quote discovery and transaction status polling, then
+bursts to 1.5x and recovers.
 
-### Profile
-* **Concurrency:** 200 virtual users (VUs)
-* **Duration:** 60 seconds
-* **Endpoints:**
-  * `GET /sep38/prices` (discovery / cached quotes)
-  * `POST /sep38/quote` (firm quotes)
+### Quote Load Profile
 
-### Acceptance Thresholds
-* `p95` latency < **150 ms** for cached quote lookups
-* `p99` latency < **500 ms** across all quote requests
-* Error rate < **0.5%** (`rate < 0.005`)
+| Scenario | Endpoint | Share |
+| -------- | -------- | ----- |
+| `quote_burst` | `GET /api/sep38/prices` | 60% |
+| `status_burst` | `GET /api/transactions/:id` | 40% |
 
-### Running the test
+### Quote Load Thresholds
+
+The run exits non-zero when any of these is breached:
+
+| Metric | Limit |
+| ------ | ----- |
+| `http_req_failed` | `rate < 0.01` |
+| `http_req_duration` | `p(95) < 250 ms` |
+| Per-endpoint latency and error rate | same limits |
+
+### Quote Load Environment
+
+| Variable | Default | Description |
+| -------- | ------- | ----------- |
+| `BASE_URL` | `http://localhost:3000` | Target host |
+| `RPS` | `500` | Sustained requests per second |
+| `DURATION` | `60s` | Length of the steady phase |
+| `BURST_FACTOR` | `1.5` | Burst peak as a multiple of `RPS` |
+| `TRANSACTION_IDS` | — | Comma-separated IDs to poll. Unset, random UUIDs are used and `404` is the expected answer |
+| `RESULTS_DIR` | `benchmarks/results` | Where the summary JSON is written |
+
+### Running against the local Docker stack
+
 ```bash
-# Default local run against http://localhost:3000
-k6 run benchmarks/k6-quote-load.js
+# 1. Start the stack with per-IP rate limiting off (k6 uses a single IP and
+#    would otherwise measure 429 responses)
+docker compose -f docker-compose.yml -f benchmarks/docker-compose.load.yml up --build -d
 
-# Target custom host
-k6 run -e TARGET_URL=https://api.example.com benchmarks/k6-quote-load.js
+# 2. Wait until it is ready
+until curl -fs http://localhost:3000/health/ready; do sleep 2; done
+
+# 3. Smoke test, then the full run
+k6 run -e RPS=20 -e DURATION=5s benchmarks/k6-quote-load.js
+k6 run -e BASE_URL=http://localhost:3000 -e RPS=500 benchmarks/k6-quote-load.js
+
+# 4. Turn the latest summary into an HTML report
+npm run bench:html-report
+
+# 5. Stop the stack
+docker compose -f docker-compose.yml -f benchmarks/docker-compose.load.yml down
+```
+
+To measure real lookups instead of the 404 path, poll existing rows:
+
+```bash
+IDS=$(docker compose exec -T postgres psql -U user -d mobilemoney_stellar -Atc \
+  "SELECT string_agg(id::text, ',') FROM (SELECT id FROM transactions LIMIT 200) t")
+k6 run -e TRANSACTION_IDS="$IDS" benchmarks/k6-quote-load.js
 ```
 
 ---
@@ -54,27 +91,28 @@ k6 run -e TARGET_URL=https://api.example.com benchmarks/k6-quote-load.js
 ## 500 RPS API Load Test — `load_test.js`
 
 Verifies that the three highest-traffic HTTP endpoints sustain **500 requests/second**
-with a **p95 latency below 200 ms**.
+with a **p95 latency below 250 ms**.
 
 ### Endpoints under test
 
 | Scenario | Endpoint | Traffic share |
 | -------- | -------- | ------------- |
-| Quote discovery | `GET /sep38/prices` | 40% |
+| Quote discovery | `GET /api/sep38/prices` | 40% |
 | Customer lookup | `GET /sep12/customer` | 35% |
-| Transaction status polling | `GET /api/v1/transactions/:id` | 25% |
+| Transaction status polling | `GET /api/transactions/:id` | 25% |
 
 ### Load Test Prerequisites
 
 * [k6](https://k6.io/docs/getting-started/installation/) ≥ v0.47 installed and in `$PATH`
-* The mobile-money server running locally on `http://localhost:3000`
+* The mobile-money server running locally on `http://localhost:3000` with rate
+  limiting off (see the Docker steps above)
 
 ### Acceptance criteria
 
 | Metric | Target |
 | ------ | ------ |
-| p95 response time | **< 200 ms** across all scenarios |
-| Error rate | < 1% per scenario |
+| p95 response time (`http_req_duration`) | **< 250 ms** across all scenarios |
+| Error rate (`http_req_failed`) | < 1% overall and per scenario |
 | Throughput | ≥ 500 req/s (steady-state) |
 
 ### Running the benchmark
@@ -88,9 +126,6 @@ npm run bench:load-test-observe
 
 # Override base URL or RPS
 k6 run -e BASE_URL=http://staging.example.com -e RPS=500 benchmarks/load_test.js
-
-# Collect raw JSON for post-processing
-k6 run --out json=benchmarks/results/load-test-500rps.json benchmarks/load_test.js
 ```
 
 ### Generating the HTML report
@@ -100,7 +135,7 @@ k6 run --out json=benchmarks/results/load-test-500rps.json benchmarks/load_test.
 npm run bench:html-report
 
 # Or point to a specific file
-node benchmarks/generate-html-report.js benchmarks/results/load-test-500rps.json
+node benchmarks/generate-html-report.js benchmarks/results/load-test-<timestamp>.json
 ```
 
 The HTML report is written to `benchmarks/results/load-test-report-<timestamp>.html` and
@@ -109,7 +144,7 @@ contains:
 * KPI summary cards (throughput, p95, p99, error rate)
 * Per-scenario latency breakdown table with pass/fail badges
 * Canvas-rendered throughput and latency bar charts
-* Red 200 ms threshold marker on the latency chart
+* Red 250 ms threshold marker on the latency chart
 
 > **Note:** Result JSON files and HTML reports are gitignored (`benchmarks/results/`).
 > Only the scripts themselves are committed.

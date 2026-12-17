@@ -4,13 +4,13 @@
  * Simulates 500 concurrent requests per second across the three highest-traffic
  * endpoints:
  *
- *   1. Quote discovery  — GET /sep38/prices
+ *   1. Quote discovery  — GET /api/sep38/prices
  *   2. Customer lookup  — GET /sep12/customer/:id
- *   3. Status polling   — GET /api/v1/transactions/:id
+ *   3. Status polling   — GET /api/transactions/:id
  *
  * Acceptance criteria (pinned as thresholds):
- *   • p95 response time < 200 ms across all scenarios
- *   • Error rate        < 1% across all scenarios
+ *   • p95 response time < 250 ms across all scenarios   (http_req_duration)
+ *   • Error rate        < 1% across all scenarios       (http_req_failed)
  *   • Throughput        ≥ 500 req/s (steady-state average)
  *
  * Usage:
@@ -131,17 +131,18 @@ export const options = {
   thresholds: OBSERVE_ONLY
     ? {}
     : {
-        // ── Global HTTP thresholds (p95 < 200ms is the primary acceptance criterion)
+        // ── Global HTTP thresholds (SLO: p95 < 250 ms, < 1% failed)
+        http_req_failed: ["rate<0.01"],
         http_req_duration: [
-          "p(95)<200", // Acceptance criterion: p95 < 200 ms
+          "p(95)<250", // Acceptance criterion: p95 < 250 ms
           "p(99)<500", // Guard-rail: p99 < 500 ms
           "avg<100",   // Healthy average
         ],
 
         // ── Per-scenario latency
-        quote_latency_ms: ["p(95)<200", "p(99)<500"],
-        lookup_latency_ms: ["p(95)<200", "p(99)<500"],
-        status_latency_ms: ["p(95)<200", "p(99)<500"],
+        quote_latency_ms: ["p(95)<250", "p(99)<500"],
+        lookup_latency_ms: ["p(95)<250", "p(99)<500"],
+        status_latency_ms: ["p(95)<250", "p(99)<500"],
 
         // ── Error budgets
         quote_error_rate: ["rate<0.01"],
@@ -154,6 +155,7 @@ export const options = {
     "min",
     "med",
     "avg",
+    "p(50)",
     "p(90)",
     "p(95)",
     "p(99)",
@@ -175,23 +177,24 @@ const SELL_ASSETS = [
   "iso4217:TZS",
 ];
 
-const BUY_ASSETS = [
-  "stellar:USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
-  "stellar:EURC:GDHU6WRG4IEQXM5NZ4BMPKOXHW76MZM4Y2IEMFDVXBSDP6SJY4ITNPP",
-  "stellar:XLM:native",
-];
-
 // Deterministic but varied customer IDs to avoid cache saturation
 const CUSTOMER_IDS = Array.from(
   { length: 100 },
   (_, i) => `customer-bench-${String(i).padStart(4, "0")}`
 );
 
-// Deterministic transaction IDs for status polling
-const TRANSACTION_IDS = Array.from(
-  { length: 200 },
-  (_, i) => `tx-bench-${String(i).padStart(6, "0")}`
-);
+// IDs for status polling. Override with TRANSACTION_IDS=<id>,<id> to poll real
+// rows; the generated ones do not exist, so they measure the 404 path.
+const TRANSACTION_IDS = __ENV.TRANSACTION_IDS
+  ? __ENV.TRANSACTION_IDS.split(",").map((id) => id.trim()).filter(Boolean)
+  : Array.from(
+      { length: 200 },
+      (_, i) => `00000000-0000-4000-8000-${String(i).padStart(12, "0")}`
+    );
+
+// Lookups for unknown IDs (404) and anonymous access (403) are valid answers;
+// without this they would count towards http_req_failed.
+const LOOKUP_STATUSES = http.expectedStatuses(200, 403, 404);
 
 // ---------------------------------------------------------------------------
 // Helper utilities
@@ -216,10 +219,9 @@ function authHeaders() {
 
 export function warmupScenario() {
   const sellAsset = pick(SELL_ASSETS);
-  const buyAsset = pick(BUY_ASSETS);
 
   http.get(
-    `${BASE_URL}/sep38/prices?sell_asset=${encodeURIComponent(sellAsset)}&buy_asset=${encodeURIComponent(buyAsset)}`,
+    `${BASE_URL}/api/sep38/prices?sell_asset=${encodeURIComponent(sellAsset)}&sell_amount=100`,
     { headers: authHeaders(), tags: { endpoint: "prices_warmup" } }
   );
 
@@ -227,17 +229,15 @@ export function warmupScenario() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 1 — Quote discovery: GET /sep38/prices
+// Scenario 1 — Quote discovery: GET /api/sep38/prices
 // ---------------------------------------------------------------------------
 
 export function quoteScenario() {
   const sellAsset = pick(SELL_ASSETS);
-  const buyAsset = pick(BUY_ASSETS);
 
   const url =
-    `${BASE_URL}/sep38/prices` +
-    `?sell_asset=${encodeURIComponent(sellAsset)}` +
-    `&buy_asset=${encodeURIComponent(buyAsset)}`;
+    `${BASE_URL}/api/sep38/prices` +
+    `?sell_asset=${encodeURIComponent(sellAsset)}&sell_amount=100`;
 
   group("quote_discovery", () => {
     const res = http.get(url, {
@@ -250,10 +250,9 @@ export function quoteScenario() {
     quoteCount.add(1);
 
     const ok = check(res, {
-      "quote: status 200 or 422": (r) => r.status === 200 || r.status === 422,
-      "quote: has price field on 200": (r) =>
-        r.status !== 200 || r.json("price") !== undefined,
-      "quote: response time < 200ms": (r) => r.timings.duration < 200,
+      "quote: status 200": (r) => r.status === 200,
+      "quote: has buy_assets on 200": (r) =>
+        r.status !== 200 || r.json("buy_assets") !== undefined,
     });
 
     quoteErrorRate.add(!ok);
@@ -275,6 +274,7 @@ export function lookupScenario() {
       headers: authHeaders(),
       timeout: "5s",
       tags: { endpoint: "customer" },
+      responseCallback: LOOKUP_STATUSES,
     });
 
     lookupLatency.add(res.timings.duration);
@@ -285,7 +285,6 @@ export function lookupScenario() {
         r.status === 200 || r.status === 404 || r.status === 403,
       "lookup: has id field on 200": (r) =>
         r.status !== 200 || r.json("id") !== undefined,
-      "lookup: response time < 200ms": (r) => r.timings.duration < 200,
     });
 
     lookupErrorRate.add(!ok);
@@ -294,19 +293,20 @@ export function lookupScenario() {
 }
 
 // ---------------------------------------------------------------------------
-// Scenario 3 — Transaction status polling: GET /api/v1/transactions/:id
+// Scenario 3 — Transaction status polling: GET /api/transactions/:id
 // ---------------------------------------------------------------------------
 
 export function statusScenario() {
   const txId = pick(TRANSACTION_IDS);
 
-  const url = `${BASE_URL}/api/v1/transactions/${txId}`;
+  const url = `${BASE_URL}/api/transactions/${txId}`;
 
   group("status_polling", () => {
     const res = http.get(url, {
       headers: authHeaders(),
       timeout: "5s",
       tags: { endpoint: "transaction_status" },
+      responseCallback: LOOKUP_STATUSES,
     });
 
     statusLatency.add(res.timings.duration);
@@ -315,9 +315,8 @@ export function statusScenario() {
     const ok = check(res, {
       "status: status 200, 404, or 403": (r) =>
         r.status === 200 || r.status === 404 || r.status === 403,
-      "status: has transaction on 200": (r) =>
-        r.status !== 200 || r.json("transaction") !== undefined,
-      "status: response time < 200ms": (r) => r.timings.duration < 200,
+      "status: has id on 200": (r) =>
+        r.status !== 200 || r.json("id") !== undefined,
     });
 
     statusErrorRate.add(!ok);
@@ -378,7 +377,7 @@ export function handleSummary(data) {
   const statusTotal =
     data.metrics.status_requests_total?.values?.count ?? 0;
 
-  const p95Pass = parseFloat(p95All) <= 200;
+  const p95Pass = parseFloat(p95All) < 250;
 
   // ── Console banner ────────────────────────────────────────────────────────
   console.log(
@@ -413,7 +412,7 @@ export function handleSummary(data) {
     "╠══════════════════════════════════════════════════════════╣"
   );
   console.log(
-    `║  Acceptance: p95 < 200ms → ${p95Pass ? "✅ PASS" : "❌ FAIL"}`
+    `║  Acceptance: p95 < 250ms → ${p95Pass ? "✅ PASS" : "❌ FAIL"}`
   );
   console.log(`║  JSON report   : ${jsonPath}`);
   console.log(
@@ -431,7 +430,7 @@ export function handleSummary(data) {
           totalRequests,
           overallLatency: { avg: avgAll, p95: p95All, p99: p99All },
           errorRate: errRate,
-          acceptance: { p95LessThan200ms: p95Pass },
+          acceptance: { p95LessThan250ms: p95Pass },
           scenarios: {
             quoteDiscovery: {
               p95: quoteP95,

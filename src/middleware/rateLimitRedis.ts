@@ -2,6 +2,7 @@ import { NextFunction, Request, RequestHandler, Response } from "express";
 import ipaddr from "ipaddr.js";
 import { redisClient } from "../config/redis";
 import logger from "../utils/logger";
+import { withTimeout } from "../utils/withTimeout";
 
 /**
  * Redis-backed per-IP token-bucket rate limiter for public and SEP endpoints
@@ -250,15 +251,6 @@ export function isWhitelisted(ip: string | undefined, ranges: ParsedRange[]): bo
 // ---------------------------------------------------------------------------
 // Middleware
 // ---------------------------------------------------------------------------
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let timer: NodeJS.Timeout;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out after ${ms}ms`)), ms);
-    timer.unref?.();
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
 
 export function createTokenBucketRateLimiter(
   options: TokenBucketOptions,

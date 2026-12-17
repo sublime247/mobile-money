@@ -65,6 +65,7 @@ After running the tests, pact files are generated in `pacts/`:
 - `MobileMoneyService-MTNMoMoAPI.json`
 - `MobileMoneyService-AirtelMoneyAPI.json`
 - `MobileMoneyService-OrangeMoneyAPI.json`
+- `StellarWallet-Sep24TransferServer.json`
 
 These JSON files contain the complete API contract and can be:
 
@@ -72,7 +73,20 @@ These JSON files contain the complete API contract and can be:
 2. **Shared with provider teams** for verification
 3. **Used in CI/CD** to catch breaking changes
 
+## Provider Verification
+
+`npm run test:pact:verify` replays the SEP-24 pact against the real
+`sep24Router` (`tests/contracts/sep24.provider.verify.ts`) with in-memory
+persistence, so no database is needed. Run `npm run test:pact` first: pact
+files are generated, not committed. CI runs both steps.
+
 ## Test Coverage
+
+### SEP-24 transfer server (`sep24.pact.test.ts`)
+
+- ✅ Interactive deposit and withdrawal
+- ✅ Missing SEP-10 token (401) and unsupported asset (400)
+- ✅ Transaction status, including unknown transactions (404)
 
 ### MTN MoMo API (`mtn.pact.test.ts`)
 

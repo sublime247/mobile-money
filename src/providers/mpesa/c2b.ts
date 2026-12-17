@@ -159,7 +159,7 @@ const RESULT_DESCRIPTIONS: Record<string, string> = {
  * form. Returns `null` when the number cannot be a Safaricom mobile number.
  */
 export function normalizeMsisdn(value: unknown): string | null {
-  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" && typeof value !== "number") return null;
   const digits = String(value).replace(/\D/g, "");
 
   if (/^254[17]\d{8}$/.test(digits)) return digits;
@@ -173,7 +173,7 @@ export function normalizeMsisdn(value: unknown): string | null {
 
 /** Normalize a bill reference for case/format-insensitive matching. */
 export function normalizeBillReference(value: unknown): string {
-  if (value === undefined || value === null) return "";
+  if (typeof value !== "string" && typeof value !== "number") return "";
   return String(value).trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 

@@ -1,10 +1,11 @@
-import { createHmac, createVerify, timingSafeEqual } from "crypto";
+import { createHmac, createVerify } from "crypto";
 import { NextFunction, Request, Response } from "express";
 import { getConfigValue } from "../config/appConfig";
 import { getCurrentRequestIp, logSecurityAnomaly } from "../services/logger";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "./errorHandler";
 import logger from "../utils/logger";
+import { safeCompare } from "../utils/safeCompare";
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000; // 300,000 ms
 
@@ -134,19 +135,13 @@ function verifyHmacSignature(
   for (const payload of payloads) {
     // Check hex encoding
     const expectedHex = createHmac("sha256", secret).update(payload).digest("hex");
-    if (
-      cleanSig.length === expectedHex.length &&
-      timingSafeEqual(Buffer.from(cleanSig), Buffer.from(expectedHex))
-    ) {
+    if (safeCompare(cleanSig, expectedHex)) {
       return true;
     }
 
     // Check base64 encoding
     const expectedBase64 = createHmac("sha256", secret).update(payload).digest("base64");
-    if (
-      cleanSig.length === expectedBase64.length &&
-      timingSafeEqual(Buffer.from(cleanSig), Buffer.from(expectedBase64))
-    ) {
+    if (safeCompare(cleanSig, expectedBase64)) {
       return true;
     }
   }

@@ -36,7 +36,7 @@ const args = process.argv.slice(2);
 const outIdx = args.indexOf("--out");
 const customOut = outIdx !== -1 ? args[outIdx + 1] : null;
 const inputFile = args.find(
-  (a) => !a.startsWith("--") && a !== args[outIdx + 1]
+  (a, i) => !a.startsWith("--") && (outIdx === -1 || i !== outIdx + 1)
 );
 
 const RESULTS_DIR = path.join(__dirname, "results");
@@ -49,8 +49,9 @@ function latestJsonFile() {
   const files = fs
     .readdirSync(RESULTS_DIR)
     .filter((f) => f.endsWith(".json") && f.startsWith("load-test-"))
-    .sort()
-    .reverse();
+    .map((f) => ({ f, mtime: fs.statSync(path.join(RESULTS_DIR, f)).mtimeMs }))
+    .sort((a, b) => b.mtime - a.mtime)
+    .map(({ f }) => f);
 
   if (files.length === 0) {
     console.error(
@@ -105,21 +106,36 @@ const metrics = {
   quoteP99: val("quote_latency_ms", "p(99)"),
   quoteErr: pct("quote_error_rate", "rate"),
   quoteReqs: m.quote_requests_total?.values?.count ?? 0,
+  quoteRps: m.quote_requests_total?.values?.rate ?? 0,
 
   lookupP50: val("lookup_latency_ms", "p(50)"),
   lookupP95: val("lookup_latency_ms", "p(95)"),
   lookupP99: val("lookup_latency_ms", "p(99)"),
   lookupErr: pct("lookup_error_rate", "rate"),
   lookupReqs: m.lookup_requests_total?.values?.count ?? 0,
+  lookupRps: m.lookup_requests_total?.values?.rate ?? 0,
 
   statusP50: val("status_latency_ms", "p(50)"),
   statusP95: val("status_latency_ms", "p(95)"),
   statusP99: val("status_latency_ms", "p(99)"),
   statusErr: pct("status_error_rate", "rate"),
   statusReqs: m.status_requests_total?.values?.count ?? 0,
+  statusRps: m.status_requests_total?.values?.rate ?? 0,
 };
 
-const p95Pass = parseFloat(metrics.p95Ms) <= 200;
+/** p95 SLO in ms, matching the k6 thresholds. */
+const P95_SLO_MS = 250;
+const meetsSlo = (p95) => parseFloat(p95) < P95_SLO_MS;
+
+/** Verdict cell; scenarios the run did not include are labelled, not failed. */
+function sloTag(requests, p95) {
+  if (!requests) return '<span class="tag">NOT RUN</span>';
+  return meetsSlo(p95)
+    ? '<span class="tag pass">PASS</span>'
+    : '<span class="tag fail">FAIL</span>';
+}
+
+const p95Pass = meetsSlo(metrics.p95Ms);
 const badgeColor = p95Pass ? "#22c55e" : "#ef4444";
 const badgeText = p95Pass ? "✅ PASS" : "❌ FAIL";
 
@@ -224,10 +240,10 @@ const html = `<!DOCTYPE html>
       <div class="value">${Number(metrics.totalReqs).toLocaleString()}</div>
       <div class="unit">requests</div>
     </div>
-    <div class="card ${parseFloat(metrics.p95Ms) <= 200 ? "pass" : "fail"}">
+    <div class="card ${meetsSlo(metrics.p95Ms) ? "pass" : "fail"}">
       <div class="label">p95 Latency</div>
       <div class="value">${metrics.p95Ms}</div>
-      <div class="unit">ms (target &lt; 200 ms)</div>
+      <div class="unit">ms (target &lt; ${P95_SLO_MS} ms)</div>
     </div>
     <div class="card">
       <div class="label">p99 Latency</div>
@@ -272,13 +288,13 @@ const html = `<!DOCTYPE html>
     <tbody>
       <tr>
         <td>Quote Discovery</td>
-        <td><code>GET /sep38/prices</code></td>
+        <td><code>GET /api/sep38/prices</code></td>
         <td>${Number(metrics.quoteReqs).toLocaleString()}</td>
         <td>${metrics.quoteP50}</td>
         <td>${metrics.quoteP95}</td>
         <td>${metrics.quoteP99}</td>
         <td>${metrics.quoteErr}</td>
-        <td><span class="tag ${parseFloat(metrics.quoteP95) <= 200 ? "pass" : "fail"}">${parseFloat(metrics.quoteP95) <= 200 ? "PASS" : "FAIL"}</span></td>
+        <td>${sloTag(metrics.quoteReqs, metrics.quoteP95)}</td>
       </tr>
       <tr>
         <td>Customer Lookup</td>
@@ -288,17 +304,17 @@ const html = `<!DOCTYPE html>
         <td>${metrics.lookupP95}</td>
         <td>${metrics.lookupP99}</td>
         <td>${metrics.lookupErr}</td>
-        <td><span class="tag ${parseFloat(metrics.lookupP95) <= 200 ? "pass" : "fail"}">${parseFloat(metrics.lookupP95) <= 200 ? "PASS" : "FAIL"}</span></td>
+        <td>${sloTag(metrics.lookupReqs, metrics.lookupP95)}</td>
       </tr>
       <tr>
         <td>Status Polling</td>
-        <td><code>GET /api/v1/transactions/:id</code></td>
+        <td><code>GET /api/transactions/:id</code></td>
         <td>${Number(metrics.statusReqs).toLocaleString()}</td>
         <td>${metrics.statusP50}</td>
         <td>${metrics.statusP95}</td>
         <td>${metrics.statusP99}</td>
         <td>${metrics.statusErr}</td>
-        <td><span class="tag ${parseFloat(metrics.statusP95) <= 200 ? "pass" : "fail"}">${parseFloat(metrics.statusP95) <= 200 ? "PASS" : "FAIL"}</span></td>
+        <td>${sloTag(metrics.statusReqs, metrics.statusP95)}</td>
       </tr>
     </tbody>
   </table>
@@ -397,9 +413,9 @@ const html = `<!DOCTYPE html>
     "throughputChart",
     ["Quote Discovery", "Customer Lookup", "Status Polling"],
     [
-      ${metrics.quoteReqs} / 60,
-      ${metrics.lookupReqs} / 60,
-      ${metrics.statusReqs} / 60,
+      ${metrics.quoteRps},
+      ${metrics.lookupRps},
+      ${metrics.statusRps},
     ].map(v => parseFloat(v.toFixed(1))),
     [COLORS.blue, COLORS.green, COLORS.purple],
     "avg req/s"
@@ -415,11 +431,11 @@ const html = `<!DOCTYPE html>
       parseFloat("${metrics.statusP95}") || 0,
       parseFloat("${metrics.p95Ms}") || 0,
     ],
-    [COLORS.blue, COLORS.green, COLORS.purple, "${p95Pass ? COLORS.green : COLORS.red}"],
+    [COLORS.blue, COLORS.green, COLORS.purple, "${badgeColor}"],
     "ms"
   );
 
-  // Draw 200ms threshold line on latency chart
+  // Draw p95 SLO threshold line on latency chart
   const latencyCanvas = document.getElementById("latencyChart");
   if (latencyCanvas) {
     const ctx = latencyCanvas.getContext("2d");
@@ -433,7 +449,7 @@ const html = `<!DOCTYPE html>
       parseFloat("${metrics.p95Ms}") || 0,
       1
     ) * 1.2;
-    const thresholdY = PAD.top + chartH - (200 / max) * chartH;
+    const thresholdY = PAD.top + chartH - (${P95_SLO_MS} / max) * chartH;
     ctx.strokeStyle = "#ef4444";
     ctx.lineWidth = 2;
     ctx.setLineDash([6, 4]);
@@ -445,7 +461,7 @@ const html = `<!DOCTYPE html>
     ctx.fillStyle = "#ef4444";
     ctx.font = "11px system-ui";
     ctx.textAlign = "left";
-    ctx.fillText("200ms threshold", W - PAD.right - 110, thresholdY - 6);
+    ctx.fillText("${P95_SLO_MS}ms threshold", W - PAD.right - 110, thresholdY - 6);
   }
 })();
 </script>
@@ -460,4 +476,4 @@ fs.mkdirSync(path.dirname(outFile), { recursive: true });
 fs.writeFileSync(outFile, html, "utf8");
 
 console.log(`✅ HTML report written to: ${outFile}`);
-console.log(`   p95 = ${metrics.p95Ms} ms  →  ${p95Pass ? "PASS" : "FAIL"} (target < 200ms)`);
+console.log(`   p95 = ${metrics.p95Ms} ms  →  ${p95Pass ? "PASS" : "FAIL"} (target < ${P95_SLO_MS}ms)`);

@@ -2,6 +2,7 @@ import crypto from "crypto";
 import { Request, Response, NextFunction } from "express";
 import logger from "../../utils/logger";
 import { getCurrentRequestIp, logSecurityAnomaly } from "../logger";
+import { safeCompare } from "../../utils/safeCompare";
 
 export interface OrangeWebhookVerifierOptions {
   publicKey?: string;
@@ -132,10 +133,7 @@ export class OrangeWebhookVerifier {
           .update(rawPayload)
           .digest("hex");
 
-        if (
-          cleanSig.length === hmacHex.length &&
-          crypto.timingSafeEqual(Buffer.from(cleanSig), Buffer.from(hmacHex))
-        ) {
+        if (safeCompare(cleanSig, hmacHex)) {
           return true;
         }
 
@@ -145,10 +143,7 @@ export class OrangeWebhookVerifier {
           .update(rawPayload)
           .digest("base64");
 
-        if (
-          cleanSig.length === hmacBase64.length &&
-          crypto.timingSafeEqual(Buffer.from(cleanSig), Buffer.from(hmacBase64))
-        ) {
+        if (safeCompare(cleanSig, hmacBase64)) {
           return true;
         }
       } catch (err: any) {

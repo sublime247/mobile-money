@@ -1,6 +1,6 @@
 import logger from "../utils/logger";
 import { Router, Request, Response } from "express";
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac } from "crypto";
 import { TransactionModel, TransactionStatus } from "../models/transaction";
 import { WebhookService, WebhookEvent } from "../services/webhook";
 import { ingestRateLimiter } from "../middleware/ingestRateLimit";
@@ -11,6 +11,7 @@ import {
   derivePublicSigningKey,
 } from "../crypto/webhookSigning";
 import { verifyOrangeWebhookSignature } from "../services/mobilemoney/orangeWebhookVerifier";
+import { safeCompare } from "../utils/safeCompare";
 
 const router = Router();
 const transactionModel = new TransactionModel();
@@ -94,11 +95,7 @@ function verifyWebhookSignature(
     const computedSignature = createHmac("sha256", secret)
       .update(payload)
       .digest("hex");
-    if (expectedSignature.length !== computedSignature.length) return false;
-    return timingSafeEqual(
-      Buffer.from(expectedSignature),
-      Buffer.from(computedSignature),
-    );
+    return safeCompare(expectedSignature, computedSignature);
   }
 
   return false;

@@ -4,6 +4,10 @@ import { redisClient } from "../config/redis";
 import { createError } from "./errorHandler";
 import { ERROR_CODES } from "../constants/errorCodes";
 import logger from "../utils/logger";
+import { withTimeout } from "../utils/withTimeout";
+
+/** Budget for the Redis transaction before the limiter fails open. */
+const REDIS_TIMEOUT_MS = Number(process.env.REDIS_COMMAND_TIMEOUT_MS) || 1000;
 
 export interface SlidingRateLimiterOptions {
   windowMs: number;
@@ -53,7 +57,7 @@ export function slidingRateLimiter(options: SlidingRateLimiterOptions) {
       // Set TTL to window size to clean up memory when inactive
       multi.expire(key, Math.ceil(options.windowMs / 1000));
       
-      const results = await multi.exec();
+      const results = await withTimeout(multi.exec(), REDIS_TIMEOUT_MS);
       
       if (!results) {
         throw new Error("Redis transaction failed");

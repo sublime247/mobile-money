@@ -8,9 +8,10 @@
  * payloads.
  */
 
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac } from "crypto";
 import { Request, Response, NextFunction } from "express";
 import logger from "../../utils/logger";
+import { safeCompare } from "../../utils/safeCompare";
 
 /** Maximum age of an accepted Wave webhook timestamp, in seconds. */
 export const WAVE_TIMESTAMP_TOLERANCE_SECONDS = 300;
@@ -86,8 +87,7 @@ export function compareWaveSignatures(
   incoming: string,
   expected: string,
 ): boolean {
-  if (incoming.length !== expected.length) return false;
-  return timingSafeEqual(Buffer.from(incoming), Buffer.from(expected));
+  return safeCompare(incoming, expected);
 }
 
 /**

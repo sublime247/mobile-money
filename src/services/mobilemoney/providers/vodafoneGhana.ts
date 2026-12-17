@@ -14,8 +14,9 @@
 
 import { AxiosInstance } from "axios";
 import { createProviderHttpClient } from "./providerHttpClient";
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac } from "crypto";
 import { attachTelcoTracingInterceptor } from "../../../utils/telcoTracing";
+import { safeCompare } from "../../../utils/safeCompare";
 
 export type VodafoneGhanaTransactionStatus =
   "completed" | "failed" | "pending" | "unknown";
@@ -190,9 +191,8 @@ export class VodafoneGhanaProvider {
       "sha256=" +
       createHmac("sha256", this.callbackSecret).update(rawBody).digest("hex");
 
-    if (expected.length !== signature.length) return false;
 
-    return timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+    return safeCompare(expected, signature);
   }
 
   /**

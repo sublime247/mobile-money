@@ -13,7 +13,7 @@ jest.mock("../../config/redis", () => ({
   redisClient: {
     isOpen: true,
     incr: jest.fn(),
-    pexpire: jest.fn(),
+    pExpire: jest.fn(),
     sendCommand: jest.fn(),
   },
 }));
@@ -21,7 +21,7 @@ jest.mock("../../config/redis", () => ({
 const mockRedisClient = redisClient as unknown as {
   isOpen: boolean;
   incr: jest.Mock;
-  pexpire: jest.Mock;
+  pExpire: jest.Mock;
 };
 
 function buildReq(userId?: string, query: Record<string, unknown> = {}) {
@@ -63,7 +63,7 @@ describe("SEP rate limiters", () => {
 
     it("allows requests under the SEP-24 limit", async () => {
       mockRedisClient.incr.mockResolvedValue(1);
-      mockRedisClient.pexpire.mockResolvedValue(1);
+      mockRedisClient.pExpire.mockResolvedValue(1);
 
       const req = buildReq("user-sep24");
       const res = buildRes();
@@ -80,7 +80,7 @@ describe("SEP rate limiters", () => {
 
     it("rejects requests when SEP-24 limit is exceeded", async () => {
       mockRedisClient.incr.mockResolvedValue(RATE_LIMIT_CONFIG.SEP24_LIMIT + 1);
-      mockRedisClient.pexpire.mockResolvedValue(1);
+      mockRedisClient.pExpire.mockResolvedValue(1);
 
       const req = buildReq("user-sep24");
       const res = buildRes();
@@ -103,7 +103,7 @@ describe("SEP rate limiters", () => {
 
     it("rejects requests when SEP-31 limit is exceeded", async () => {
       mockRedisClient.incr.mockResolvedValue(RATE_LIMIT_CONFIG.SEP31_LIMIT + 1);
-      mockRedisClient.pexpire.mockResolvedValue(1);
+      mockRedisClient.pExpire.mockResolvedValue(1);
 
       const req = buildReq("user-sep31");
       const res = buildRes();
@@ -125,7 +125,7 @@ describe("SEP rate limiters", () => {
 
     it("rejects requests when SEP-12 limit is exceeded", async () => {
       mockRedisClient.incr.mockResolvedValue(RATE_LIMIT_CONFIG.SEP12_LIMIT + 1);
-      mockRedisClient.pexpire.mockResolvedValue(1);
+      mockRedisClient.pExpire.mockResolvedValue(1);
 
       const req = buildReq("user-sep12");
       const res = buildRes();
@@ -145,7 +145,7 @@ describe("SEP rate limiters", () => {
   describe("rateLimitExport", () => {
     it("rejects export requests when hourly limit is exceeded", async () => {
       mockRedisClient.incr.mockResolvedValue(RATE_LIMIT_CONFIG.EXPORT_LIMIT + 1);
-      mockRedisClient.pexpire.mockResolvedValue(1);
+      mockRedisClient.pExpire.mockResolvedValue(1);
 
       const req = buildReq("admin-1");
       const res = buildRes();

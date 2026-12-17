@@ -1,4 +1,5 @@
 import logger from "../utils/logger";
+import { withTimeout } from "../utils/withTimeout";
 import { createClient } from "redis";
 import RedisStore from "connect-redis";
 
@@ -34,6 +35,27 @@ function delLocalCache(key: string): void {
     localFallbackCache.splice(index, 1);
   }
 }
+
+/**
+ * Upper bound for a single command on the shared client. Without it, a Redis
+ * that accepts connections but stops replying would hang every request that
+ * awaits a cache lookup, rate-limit check or health ping.
+ */
+const REDIS_COMMAND_TIMEOUT_MS =
+  Number(process.env.REDIS_COMMAND_TIMEOUT_MS) || 1000;
+
+/** Commands that reject after REDIS_COMMAND_TIMEOUT_MS; callers handle it. */
+const TIME_BOUNDED_COMMANDS: ReadonlySet<string | symbol> = new Set([
+  "eval",
+  "expire",
+  "incr",
+  "keys",
+  "pExpire",
+  "ping",
+  "publish",
+  "sMembers",
+  "setEx",
+]);
 
 const DEFAULT_REDIS_URL = "redis://localhost:6379";
 const BASE_REDIS_URL = process.env.REDIS_URL || DEFAULT_REDIS_URL;
@@ -79,6 +101,9 @@ let sentinelSubscriber: ReturnType<typeof createClient> | null = null;
 const redisClient = createClient({
   url: activeRedisUrl,
   ...REDIS_AUTH,
+  // Fail commands immediately while disconnected instead of queueing them
+  // until the reconnect, so fail-open paths actually run during an outage.
+  disableOfflineQueue: true,
   socket: {
     reconnectStrategy: (retries, cause) => {
       if (SENTINEL_ENABLED) {
@@ -407,7 +432,10 @@ const proxyHandler: ProxyHandler<typeof redisClient> = {
       return async (...args: Parameters<typeof target.get>) => {
         if (isRedisClusterOffline) return getLocalCache(args[0] as string);
         try {
-          return await target.get(...args);
+          return await withTimeout(
+            target.get(...args),
+            REDIS_COMMAND_TIMEOUT_MS,
+          );
         } catch (e) {
           return getLocalCache(args[0] as string);
         }
@@ -420,7 +448,10 @@ const proxyHandler: ProxyHandler<typeof redisClient> = {
           return "OK";
         }
         try {
-          return await target.set(...args);
+          return await withTimeout(
+            target.set(...args),
+            REDIS_COMMAND_TIMEOUT_MS,
+          );
         } catch (e) {
           setLocalCache(args[0] as string, String(args[1]));
           return "OK";
@@ -435,7 +466,10 @@ const proxyHandler: ProxyHandler<typeof redisClient> = {
           return 1;
         }
         try {
-          return await target.del(...args);
+          return await withTimeout(
+            target.del(...args),
+            REDIS_COMMAND_TIMEOUT_MS,
+          );
         } catch (e) {
           const key = Array.isArray(args[0]) ? args[0][0] : args[0];
           delLocalCache(key as string);
@@ -443,7 +477,12 @@ const proxyHandler: ProxyHandler<typeof redisClient> = {
         }
       };
     }
-    return Reflect.get(target, prop, receiver);
+    const value = Reflect.get(target, prop, receiver);
+    if (TIME_BOUNDED_COMMANDS.has(prop) && typeof value === "function") {
+      return (...args: unknown[]) =>
+        withTimeout(value.apply(target, args), REDIS_COMMAND_TIMEOUT_MS);
+    }
+    return value;
   },
 };
 

@@ -564,7 +564,7 @@ app.use("/sep10", sepRateLimiter, createSep10Router());
 app.use("/sep8", sepRateLimiter, createSep8Router(pool));
 app.use("/sep31", sepRateLimiter, sep31Router);
 app.use("/sep24", sepRateLimiter, sep24Router);
-app.use("/sep38", sepRateLimiter, sep38Router);
+app.use(["/sep38", "/api/sep38"], sepRateLimiter, sep38Router);
 app.use("/api/v1/moov", requireAuth, createMoovRouter());
 app.use("/sep12", sepRateLimiter, createSep12Router(pool));
 app.use("/sep30", sepRateLimiter, sep30Routes);

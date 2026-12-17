@@ -15,6 +15,8 @@ module.exports = {
     "^uint8array-extras$": "<rootDir>/__mocks__/uint8array-extras.js",
     "^@exodus/bytes(/.*)?$": "<rootDir>/__mocks__/exodus-bytes.js",
     "^@stellar/stellar-sdk$": "<rootDir>/__mocks__/stellar-sdk.js",
+    // Provider verification loads src/ files that import "../foo.js".
+    "^(\\.\\.?\\/.+)\\.js$": "$1",
   },
   // Pact mock servers bind to ports — run serially to avoid conflicts
   maxWorkers: 1,

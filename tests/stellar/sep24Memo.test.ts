@@ -2,6 +2,7 @@ import request from "supertest";
 import express from "express";
 import { randomBytes } from "crypto";
 import { Keypair, Memo } from "@stellar/stellar-sdk";
+import jwt from "jsonwebtoken";
 
 jest.mock("../../src/middleware/rateLimit", () => ({
   sep24RateLimiter: (_req: any, _res: any, next: any) => next(),
@@ -36,10 +37,17 @@ app.use(errorHandler);
 
 const ENDPOINT = "/sep24/transactions/deposit/interactive";
 
+/** Deposits are authenticated with the SEP-10 token of the wallet. */
+const authorization = `Bearer ${jwt.sign(
+  { sub: Keypair.random().publicKey() },
+  process.env.JWT_SECRET as string,
+)}`;
+
 /** Each test uses a fresh account to stay under the per-account limit. */
 const deposit = (extra: Record<string, unknown> = {}) =>
   request(app)
     .post(ENDPOINT)
+    .set("Authorization", authorization)
     .send({
       asset_code: "XLM",
       amount: "10",
@@ -93,11 +101,14 @@ describe("POST /sep24/transactions/deposit/interactive — memo", () => {
   });
 
   it("still accepts deposits without a memo on the legacy path", async () => {
-    const res = await request(app).post("/sep24/deposit").send({
-      asset_code: "XLM",
-      amount: "10",
-      account: Keypair.random().publicKey(),
-    });
+    const res = await request(app)
+      .post("/sep24/deposit")
+      .set("Authorization", authorization)
+      .send({
+        asset_code: "XLM",
+        amount: "10",
+        account: Keypair.random().publicKey(),
+      });
 
     expect(res.status).toBe(200);
     const tx = getTransaction(res.body.id)!;
