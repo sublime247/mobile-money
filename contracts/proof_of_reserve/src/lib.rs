@@ -38,6 +38,8 @@ const LATEST: Symbol = symbol_short!("LATEST");
 const MAX_AGE: Symbol = symbol_short!("MAX_AGE");
 const PENDING_MAX_AGE: Symbol = symbol_short!("PEND_AGE");
 const CUSTODIANS: Symbol = symbol_short!("CUSTODIAN");
+const CUSTODIAN_ADDRS: Symbol = symbol_short!("CUST_ADR");
+const LAST_NONCE: Symbol = symbol_short!("LAST_NNC");
 
 /// An attestation older than this many seconds is rejected by
 /// `is_fully_backed`/`latest_attestation` callers that care about
@@ -88,6 +90,8 @@ pub enum ProofOfReserveError {
     AttestationTimestampMismatch = 14,
     /// The custodian key is already registered.
     CustodianAlreadyRegistered = 15,
+    /// Attestation sequence nonce is not strictly greater than `last_nonce`.
+    InvalidNonce = 16,
 }
 
 #[contracttype]
@@ -304,6 +308,92 @@ impl ProofOfReserveContract {
             .saturating_mul(10_000)
             .checked_div(attestation.on_chain_supply)
             .unwrap_or(i128::MAX))
+    }
+
+    /// Read-only alias returning the latest fresh reserve ratio in scaled basis points
+    /// (`10_000` = 100%).
+    pub fn get_reserve_ratio(env: Env) -> Result<i128, ProofOfReserveError> {
+        Self::reserve_ratio_bps(env)
+    }
+
+    /// Returns the last accepted attestation sequence nonce (0 if none submitted yet).
+    pub fn last_nonce(env: Env) -> u64 {
+        env.storage().instance().get(&LAST_NONCE).unwrap_or(0)
+    }
+
+    /// Returns the list of authorized custodian addresses.
+    pub fn custodians(env: Env) -> Vec<Address> {
+        env.storage()
+            .instance()
+            .get(&CUSTODIAN_ADDRS)
+            .unwrap_or_else(|| Vec::new(&env))
+    }
+
+    /// Register an authorized custodian address. Admin-only.
+    pub fn register_custodian(env: Env, custodian: Address) -> Result<(), ProofOfReserveError> {
+        Self::get_admin(&env)?.require_auth();
+
+        let mut list = Self::custodians(env.clone());
+        if list.iter().any(|c| c == custodian) {
+            return Err(ProofOfReserveError::CustodianAlreadyRegistered);
+        }
+        list.push_back(custodian);
+        env.storage().instance().set(&CUSTODIAN_ADDRS, &list);
+        env.storage().instance().extend_ttl(1000, 10000);
+        Ok(())
+    }
+
+    /// Submit a reserve attestation from an authorized custodian with a
+    /// monotonically increasing sequence `nonce`.
+    ///
+    /// Requires `custodian.require_auth()` and rejects `nonce <= last_nonce`
+    /// with `ProofOfReserveError::InvalidNonce`.
+    pub fn submit_custodian_attestation(
+        env: Env,
+        custodian: Address,
+        on_chain_supply: i128,
+        reserve_balance: i128,
+        nonce: u64,
+    ) -> Result<(), ProofOfReserveError> {
+        custodian.require_auth();
+
+        let list = Self::custodians(env.clone());
+        if !list.iter().any(|c| c == custodian) {
+            return Err(ProofOfReserveError::UnauthorizedCustodian);
+        }
+        if on_chain_supply < 0 || reserve_balance < 0 {
+            return Err(ProofOfReserveError::InvalidAmount);
+        }
+
+        let last = Self::last_nonce(env.clone());
+        if nonce <= last {
+            return Err(ProofOfReserveError::InvalidNonce);
+        }
+
+        env.storage().instance().set(&LAST_NONCE, &nonce);
+
+        let attested_at = env.ledger().timestamp();
+        let mut signers = Vec::new(&env);
+        signers.push_back(custodian);
+
+        let attestation = Attestation {
+            on_chain_supply,
+            reserve_balance,
+            attested_at,
+            signers,
+        };
+        env.storage().instance().set(&LATEST, &attestation);
+        env.storage().instance().extend_ttl(1000, 10000);
+
+        AttestationSubmitted {
+            attested_at,
+            on_chain_supply,
+            reserve_balance,
+            signer_count: 1,
+        }
+        .publish(&env);
+
+        Ok(())
     }
 
     pub fn admin(env: Env) -> Result<Address, ProofOfReserveError> {
