@@ -14,10 +14,48 @@ async function ensureIdempotencyTable() {
       status VARCHAR(50) NOT NULL,
       response_status INTEGER,
       response_body JSONB,
+      request_hash CHAR(64),
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
       updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
   `, []);
+  // Tables created before issue #2666 lack the payload hash column, and the
+  // TTL purge scans by created_at.
+  await queryWrite(
+    `ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS request_hash CHAR(64)`,
+    [],
+  );
+  await queryWrite(
+    `CREATE INDEX IF NOT EXISTS idx_idempotency_keys_created_at ON idempotency_keys (created_at)`,
+    [],
+  );
+}
+
+/**
+ * Serialises a value with object keys sorted, so two payloads that differ
+ * only in key order hash identically.
+ */
+function canonicalJson(value: unknown): string {
+  if (value === undefined) return "null";
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (Buffer.isBuffer(value)) return JSON.stringify(value.toString("base64"));
+  const entries = Object.keys(value as Record<string, unknown>)
+    .filter((k) => (value as Record<string, unknown>)[k] !== undefined)
+    .sort()
+    .map(
+      (k) =>
+        `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`,
+    );
+  return `{${entries.join(",")}}`;
+}
+
+/** SHA-256 (hex) of the canonical request body stored with an Idempotency-Key. */
+export function computeRequestBodyHash(body: unknown): string {
+  return crypto
+    .createHash("sha256")
+    .update(canonicalJson(body ?? {}))
+    .digest("hex");
 }
 
 // Ensure table exists on load
@@ -44,10 +82,36 @@ export async function idempotency(req: Request, res: Response, next: NextFunctio
     }
 
     // 2. Check if key already exists
+    const requestHash = computeRequestBodyHash(req.body);
     const recordResult = await client.query("SELECT * FROM idempotency_keys WHERE key = $1", [key]);
     if (recordResult.rows.length > 0) {
       const record = recordResult.rows[0];
-      // 3. Duplicate execution requests return original result
+      // 3. Same key, different payload: a client bug or a replay attempt.
+      // Records stored before the hash column existed have no hash to compare.
+      if (record.request_hash && record.request_hash.trim() !== requestHash) {
+        await client.query("SELECT pg_advisory_unlock($1)", [lockId]);
+        client.release();
+        logger.warn(
+          {
+            event: "idempotency_key_conflict",
+            idempotencyKeyHash: crypto.createHash("sha256").update(key).digest("hex"),
+            storedRequestHash: record.request_hash.trim(),
+            receivedRequestHash: requestHash,
+            recordStatus: record.status,
+            method: req.method,
+            path: req.originalUrl,
+            ip: req.ip,
+          },
+          "[idempotency] Idempotency-Key reused with a different payload (possible client bug or replay attempt)",
+        );
+        return res.status(409).json({
+          error: "idempotency_key_conflict",
+          message:
+            "This Idempotency-Key was already used with a different request payload. Use a new key for a new operation.",
+        });
+      }
+
+      // 4. Duplicate execution requests return original result
       if (record.status === "completed") {
         await client.query("SELECT pg_advisory_unlock($1)", [lockId]);
         client.release();
@@ -59,8 +123,8 @@ export async function idempotency(req: Request, res: Response, next: NextFunctio
       }
     } else {
       await client.query(
-        "INSERT INTO idempotency_keys (key, status) VALUES ($1, 'processing')",
-        [key]
+        "INSERT INTO idempotency_keys (key, status, request_hash) VALUES ($1, 'processing', $2)",
+        [key, requestHash]
       );
     }
 

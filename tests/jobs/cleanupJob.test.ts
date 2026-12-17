@@ -14,6 +14,14 @@ jest.mock("../../src/models/transaction", () => ({
   })),
 }));
 
+jest.mock("../../src/services/kycRetentionService", () => ({
+  runKycRetentionPurge: jest.fn().mockResolvedValue({
+    purgedCount: 0,
+    skippedCount: 0,
+    errors: [],
+  }),
+}));
+
 import { runCleanupJob } from "../../src/jobs/cleanupJob";
 
 describe("runCleanupJob", () => {
@@ -27,9 +35,12 @@ describe("runCleanupJob", () => {
     await runCleanupJob();
 
     expect(mockReleaseAllExpiredIdempotencyKeys).toHaveBeenCalledTimes(1);
-    expect(mockPoolQuery).toHaveBeenCalledTimes(1);
+    expect(mockPoolQuery).toHaveBeenCalledTimes(2);
     expect(mockPoolQuery.mock.calls[0][0]).toContain(
       "DELETE FROM transactions",
+    );
+    expect(mockPoolQuery.mock.calls[1][0]).toContain(
+      "DELETE FROM idempotency_keys",
     );
   });
 });
