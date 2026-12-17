@@ -1,3 +1,10 @@
+import express from "express";
+import request from "supertest";
+import {
+  createDbPoolGuard,
+  DB_POOL_SATURATION_LOG_INTERVAL_MS,
+} from "../../src/middleware/dbPoolGuard";
+import { emitPoolMetrics } from "../../src/utils/metrics";
 import {
   getPoolStatistics,
   PoolCountsSource,
@@ -196,5 +203,128 @@ describe("PoolStarvationMonitor", () => {
     } finally {
       jest.useRealTimers();
     }
+  });
+});
+
+// ── #2662: fast-fail guard and pool gauges ─────────────────────────────────────
+
+interface GuardPool {
+  totalCount: number;
+  idleCount: number;
+  waitingCount: number;
+}
+
+function buildApp(pool: GuardPool, opts: { now?: () => number; warn?: jest.Mock } = {}) {
+  const warn = opts.warn ?? jest.fn();
+  const app = express();
+  app.use(
+    createDbPoolGuard({
+      getPool: () => pool,
+      poolName: "test",
+      waitingThreshold: 5,
+      enabled: true,
+      now: opts.now,
+      log: { warn } as any,
+    }),
+  );
+  app.get("/api/v1/transactions", (_req, res) => res.json({ ok: true }));
+  app.post("/api/v1/transactions", (_req, res) => res.status(201).json({ ok: true }));
+  app.get("/health", (_req, res) => res.json({ status: "ok" }));
+  app.get("/api/webhooks/wave", (_req, res) => res.json({ ok: true }));
+  return { app, warn };
+}
+
+describe("dbPoolGuard: pool exhaustion fast-fail", () => {
+  it("lets reads through while the waiting queue is within the threshold", async () => {
+    const { app } = buildApp({ totalCount: 30, idleCount: 0, waitingCount: 5 });
+    await request(app).get("/api/v1/transactions").expect(200);
+  });
+
+  it("rejects non-critical reads with 503 and Retry-After: 2 once the pool is exhausted", async () => {
+    const { app } = buildApp({ totalCount: 30, idleCount: 0, waitingCount: 6 });
+    const res = await request(app).get("/api/v1/transactions").expect(503);
+    expect(res.headers["retry-after"]).toBe("2");
+    expect(res.body).toMatchObject({ error: "service_unavailable", retryAfter: 2 });
+  });
+
+  it("never sheds writes, health probes or provider callbacks", async () => {
+    const { app } = buildApp({ totalCount: 30, idleCount: 0, waitingCount: 500 });
+    await request(app).post("/api/v1/transactions").expect(201);
+    await request(app).get("/health").expect(200);
+    await request(app).get("/api/webhooks/wave").expect(200);
+  });
+
+  it("recovers as soon as the queue drains", async () => {
+    const pool = { totalCount: 30, idleCount: 0, waitingCount: 50 };
+    const { app } = buildApp(pool);
+    await request(app).get("/api/v1/transactions").expect(503);
+    pool.waitingCount = 0;
+    pool.idleCount = 10;
+    await request(app).get("/api/v1/transactions").expect(200);
+  });
+
+  it("logs saturation at most once per 30 seconds", async () => {
+    let clock = 1_000_000;
+    const { app, warn } = buildApp(
+      { totalCount: 30, idleCount: 0, waitingCount: 20 },
+      { now: () => clock },
+    );
+
+    for (let i = 0; i < 5; i++) {
+      await request(app).get("/api/v1/transactions").expect(503);
+    }
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    clock += DB_POOL_SATURATION_LOG_INTERVAL_MS - 1;
+    await request(app).get("/api/v1/transactions").expect(503);
+    expect(warn).toHaveBeenCalledTimes(1);
+
+    clock += 1;
+    await request(app).get("/api/v1/transactions").expect(503);
+    expect(warn).toHaveBeenCalledTimes(2);
+    expect(warn.mock.calls[1][0]).toMatchObject({
+      pool: "test",
+      waiting: 20,
+      threshold: 5,
+      shedSinceLastLog: 6, // 4 from the burst + 2 after it
+    });
+  });
+
+  it("lets requests through if the pool cannot be read", async () => {
+    const app = express();
+    app.use(
+      createDbPoolGuard({
+        getPool: () => {
+          throw new Error("pool not initialised");
+        },
+        waitingThreshold: 0,
+        enabled: true,
+      }),
+    );
+    app.get("/x", (_req, res) => res.json({ ok: true }));
+    await request(app).get("/x").expect(200);
+  });
+
+  it("is a no-op when disabled", async () => {
+    const app = express();
+    app.use(
+      createDbPoolGuard({
+        getPool: () => ({ totalCount: 1, idleCount: 0, waitingCount: 999 }),
+        waitingThreshold: 0,
+        enabled: false,
+      }),
+    );
+    app.get("/x", (_req, res) => res.json({ ok: true }));
+    await request(app).get("/x").expect(200);
+  });
+});
+
+describe("db pool Prometheus gauges", () => {
+  it("exposes db_pool_total, db_pool_idle and db_pool_waiting", async () => {
+    emitPoolMetrics({ totalCount: 30, idleCount: 4, waitingCount: 12 }, "starvation");
+    const text = await register.metrics();
+    expect(text).toMatch(/db_pool_total\{pool="starvation"\} 30/);
+    expect(text).toMatch(/db_pool_idle\{pool="starvation"\} 4/);
+    expect(text).toMatch(/db_pool_waiting\{pool="starvation"\} 12/);
   });
 });

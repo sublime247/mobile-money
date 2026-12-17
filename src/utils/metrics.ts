@@ -360,6 +360,40 @@ export const poolWaitingRequests = new Gauge({
   registers: [register],
 });
 
+/**
+ * Raw pg.Pool counters (#2662). These mirror the pool's own totalCount /
+ * idleCount / waitingCount so saturation alerts and the dbPoolGuard
+ * fast-fail threshold read the same numbers.
+ */
+export const dbPoolTotal = new Gauge({
+  name: "db_pool_total",
+  help: "Total connections (idle + checked out) held by the PostgreSQL pool",
+  labelNames: ["pool"] as const,
+  registers: [register],
+});
+
+export const dbPoolIdle = new Gauge({
+  name: "db_pool_idle",
+  help: "Idle connections in the PostgreSQL pool",
+  labelNames: ["pool"] as const,
+  registers: [register],
+});
+
+export const dbPoolWaiting = new Gauge({
+  name: "db_pool_waiting",
+  help: "Requests queued waiting for a PostgreSQL pool connection",
+  labelNames: ["pool"] as const,
+  registers: [register],
+});
+
+export const dbPoolAcquireDurationSeconds = new Histogram({
+  name: "db_pool_acquire_duration_seconds",
+  help: "Time spent waiting to acquire a PostgreSQL pool connection",
+  labelNames: ["pool"] as const,
+  buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.25, 0.5, 1, 2, 5, 10],
+  registers: [register],
+});
+
 export interface PoolMetricsSource {
   totalCount?: number;
   idleCount?: number;
@@ -379,6 +413,9 @@ export function emitPoolMetrics(
   dbPoolActiveConnections.labels(poolName).set(active);
   dbPoolIdleConnections.labels(poolName).set(idle);
   dbPoolWaitingClients.labels(poolName).set(waiting);
+  dbPoolTotal.labels(poolName).set(total);
+  dbPoolIdle.labels(poolName).set(idle);
+  dbPoolWaiting.labels(poolName).set(waiting);
   poolActiveConnections.labels(poolName).set(active);
   poolWaitingRequests.labels(poolName).set(waiting);
 }

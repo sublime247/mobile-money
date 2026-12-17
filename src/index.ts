@@ -60,7 +60,8 @@ import {
   SESSION_TTL_SECONDS,
 } from "./config/redis";
 import { createOAuthRouter } from "./auth/oauth";
-import { pool } from "./config/database";
+import { pool, getPrimaryPool } from "./config/database";
+import { createDbPoolGuard } from "./middleware/dbPoolGuard";
 import {
   getSessionCookieOptions,
   getSessionTrustProxy,
@@ -268,6 +269,8 @@ app.use(i18nMiddleware);
 // business logic, session handling, or route matching.
 app.use(ipBlacklistMiddleware);
 app.use(dbConnectionLeakDetector);
+// Shed non-critical reads with 503 when the PostgreSQL pool queue backs up (#2662).
+app.use(createDbPoolGuard({ getPool: getPrimaryPool, poolName: "primary" }));
 app.use(providerLogMaskingMiddleware);
 
 app.use(shutdownHandler.middleware);

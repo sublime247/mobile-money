@@ -6,6 +6,7 @@ import {
   dbReplicaLagSeconds,
   dbReplicaReadEnabled,
   emitPoolMetrics,
+  dbPoolAcquireDurationSeconds,
 } from "../utils/metrics";
 import { startDeadlockDetector } from "./deadlockDetector";
 import { IS_SANDBOX, SANDBOX_DATABASE_URL, DATABASE_URL, DR_DATABASE_URL } from "./env";
@@ -616,6 +617,7 @@ export const attachPoolSaturationListeners = (
       if (started !== undefined) {
         poolWaitStartedAt.delete(client as object);
         const waitMs = Date.now() - started;
+        dbPoolAcquireDurationSeconds.labels(poolName).observe(waitMs / 1000);
         if (waitMs > DB_POOL_WAIT_ALERT_MS) {
           const total = (poolInstance as any).totalCount ?? 0;
           const idle = (poolInstance as any).idleCount ?? 0;
@@ -778,6 +780,14 @@ function createPrimaryPool(): Pool {
 }
 
 export let pool: Pool = createPrimaryPool();
+
+/**
+ * Current primary pool. `pool` is reassigned on reconnect, so callers that
+ * keep a reference (e.g. middleware) should read it through this getter.
+ */
+export function getPrimaryPool(): Pool {
+  return pool;
+}
 
 export async function getPoolClient() {
   return pool.connect();
