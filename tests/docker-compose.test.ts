@@ -114,6 +114,26 @@ describe("docker-compose.dev.yml", () => {
   });
 });
 
+describe("Dockerfile", () => {
+  const dockerfile = fs.readFileSync(
+    path.join(__dirname, "..", "Dockerfile"),
+    "utf8",
+  );
+  const [, builder, , production] = dockerfile.split(/^FROM /m);
+
+  it("compiles in a builder stage, apart from the production runtime", () => {
+    expect(builder).toContain("AS builder");
+    expect(builder).toContain("RUN npm run build");
+    expect(production).toContain("AS production");
+    expect(production).not.toContain("npm ci");
+  });
+
+  it("runs the production process as the non-root node user", () => {
+    const users = production.match(/^USER .+$/gm) ?? [];
+    expect(users).toEqual(["USER node"]);
+  });
+});
+
 describe(".env.docker", () => {
   it("exists and documents the variables the compose files reference", () => {
     const filePath = path.join(__dirname, "..", ".env.docker");
