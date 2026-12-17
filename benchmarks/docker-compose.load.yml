@@ -1,0 +1,9 @@
+# Overrides for load testing the local stack:
+#   docker compose -f docker-compose.yml -f benchmarks/docker-compose.load.yml up --build -d
+#
+# k6 sends everything from one IP, so the per-IP limiters would answer 429
+# after the first few requests. Never use this file for a public deployment.
+services:
+  app:
+    environment:
+      RATE_LIMIT_ENABLED: "false"
