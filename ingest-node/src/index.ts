@@ -18,6 +18,8 @@
  *   NATS_ENABLED      — publish to NATS JetStream (default: false)
  *   REDIS_STREAM      — stream key (default: callbacks)
  *   NATS_SUBJECT      — NATS subject (default: callbacks.ingest)
+ *   DLQ_KEY           — Redis list for events that failed to publish
+ *                       (default: callbacks:dlq; needs REDIS_ENABLED)
  *   WEBHOOK_SECRET    — HMAC-SHA256 key; when set, /ingest requires a valid
  *                       X-Signature or X-Hub-Signature-256 header
  *
@@ -40,6 +42,7 @@ import {
   collectDefaultMetrics,
 } from "prom-client";
 import fastifyRateLimit from "@fastify/rate-limit";
+import { randomUUID } from "crypto";
 import { hasValidSignature } from "./signature";
 
 // ---------------------------------------------------------------------------
@@ -54,6 +57,7 @@ const NATS_ENABLED = process.env.NATS_ENABLED === "true";
 const REDIS_STREAM = process.env.REDIS_STREAM || "callbacks";
 const NATS_SUBJECT = process.env.NATS_SUBJECT || "callbacks.ingest";
 const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET;
+const DLQ_KEY = process.env.DLQ_KEY || "callbacks:dlq";
 
 // Redis connection pool configuration
 const REDIS_POOL_SIZE = parseInt(process.env.REDIS_POOL_SIZE || "10");
@@ -115,6 +119,12 @@ const redisPoolOperationDurationSeconds = new Histogram({
   help: "Duration of Redis pool operations in seconds",
   labelNames: ["operation"], // get_connection, execute_command
   buckets: [0.0001, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1],
+  registers: [register],
+});
+
+const ingestDlqWritesTotal = new Counter({
+  name: "ingest_dlq_writes_total",
+  help: "Total number of events written to the dead-letter queue",
   registers: [register],
 });
 
@@ -408,6 +418,27 @@ async function publish(payload: CallbackPayload): Promise<void> {
   }
 }
 
+// Returns false when the event could not be stored, so the caller can fail the
+// request and let the provider retry.
+async function writeDeadLetter(entry: {
+  correlation_id: string;
+  received_at: string;
+  error: string;
+  payload: CallbackPayload;
+}): Promise<boolean> {
+  if (!redisPool) return false;
+  try {
+    await redisPool.executeCommand(async (client) =>
+      client.rpush(DLQ_KEY, JSON.stringify(entry)),
+    );
+  } catch (err) {
+    console.error("[ingest-node] dead-letter write failed:", err);
+    return false;
+  }
+  ingestDlqWritesTotal.inc();
+  return true;
+}
+
 // ---------------------------------------------------------------------------
 // HTTP server
 // ---------------------------------------------------------------------------
@@ -443,6 +474,7 @@ if (WEBHOOK_SECRET) {
 
 app.post<{ Body: unknown }>("/ingest", async (req, reply) => {
   const requestStart = process.hrtime.bigint();
+  const receivedAt = new Date().toISOString();
   try {
     // --- Parse + validate ---
     const parseStart = process.hrtime.bigint();
@@ -464,7 +496,24 @@ app.post<{ Body: unknown }>("/ingest", async (req, reply) => {
 
     // --- Publish to streams ---
     const publishStart = process.hrtime.bigint();
-    await publish(parsed.data);
+    try {
+      await publish(parsed.data);
+    } catch (err) {
+      const header = req.headers["x-correlation-id"];
+      const correlationId =
+        typeof header === "string" && header ? header : randomUUID();
+      const stored = await writeDeadLetter({
+        correlation_id: correlationId,
+        received_at: receivedAt,
+        error: err instanceof Error ? err.message : String(err),
+        payload: parsed.data,
+      });
+      if (!stored) throw err;
+      console.error(
+        `[ingest-node] publish failed, dead-lettered ${correlationId}:`,
+        err,
+      );
+    }
     const publishNs = Number(process.hrtime.bigint() - publishStart);
     ingestPublishDurationSeconds.observe({ target: "all" }, publishNs / 1e9);
 
