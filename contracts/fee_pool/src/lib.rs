@@ -153,6 +153,7 @@ const STATE: &str = "STATE";
 const PROVIDERS: &str = "PROVIDERS";
 const TOTAL_SHARES: &str = "TOTAL_SHARES";
 const PENDING_FEE: Symbol = symbol_short!("PEND_FEE");
+const UNDISTRIBUTED_DUST: Symbol = symbol_short!("DUST");
 
 // ── Contract ─────────────────────────────────────────────────────────────────
 
@@ -333,7 +334,7 @@ impl FeePoolContract {
     ) -> Result<(), FeePoolError> {
         provider.require_auth();
 
-        let state: FeePoolState = env
+        let _state: FeePoolState = env
             .storage()
             .instance()
             .get(&STATE)
@@ -521,7 +522,7 @@ impl FeePoolContract {
             // Weight = liquidity * (uptime / 100) * sqrt(transaction_count)
             let uptime_factor = metrics.uptime as i128;
             let tx_factor = if metrics.transaction_count > 0 {
-                (metrics.transaction_count as f64).sqrt() as i128
+                metrics.transaction_count.isqrt() as i128
             } else {
                 1
             };
@@ -534,15 +535,29 @@ impl FeePoolContract {
             return Err(FeePoolError::NoFeesAvailable);
         }
 
-        // Distribute fees based on weighted shares
+        // Distribute fees based on weighted shares and track rounding dust
         let token_client = token::Client::new(&env, &state.token);
         let contract_addr = env.current_contract_address();
+        let mut total_distributed: i128 = 0;
 
         for (provider, weight) in weighted_shares.iter() {
-            let share = state.total_fees * weight / total_weighted_shares;
+            let share = state.total_fees.saturating_mul(weight) / total_weighted_shares;
             if share > 0 {
                 token_client.transfer(&contract_addr, &provider, &share);
+                total_distributed += share;
             }
+        }
+
+        let dust = state.total_fees - total_distributed;
+        if dust > 0 {
+            let prev_dust: i128 = env
+                .storage()
+                .instance()
+                .get(&UNDISTRIBUTED_DUST)
+                .unwrap_or(0);
+            env.storage()
+                .instance()
+                .set(&UNDISTRIBUTED_DUST, &(prev_dust + dust));
         }
 
         // Reset fee pool and update last distribution time
@@ -591,6 +606,17 @@ impl FeePoolContract {
         let total = env.storage().instance().get(&TOTAL_SHARES).unwrap_or(0);
         env.storage().instance().extend_ttl(1000, 10000);
         total
+    }
+
+    /// Return cumulative undistributed rounding dust retained in the contract.
+    pub fn get_undistributed_dust(env: Env) -> i128 {
+        let dust = env
+            .storage()
+            .instance()
+            .get(&UNDISTRIBUTED_DUST)
+            .unwrap_or(0);
+        env.storage().instance().extend_ttl(1000, 10000);
+        dust
     }
 
     // ── get_provider_count ────────────────────────────────────────────────────
