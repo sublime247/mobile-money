@@ -29,13 +29,18 @@ provider "aws" {
   default_tags {
     tags = {
       Project     = var.project
-      Environment = var.environment
+      Environment = local.environment_name
       ManagedBy   = "terraform"
     }
   }
 }
 
 locals {
+  # The modules key resource names, NODE_ENV, deletion protection and log
+  # retention off the long name "production". Translating here keeps existing
+  # production resources in place when the input is the short "prod".
+  environment_name = var.environment == "prod" ? "production" : var.environment
+
   remote_state_bucket_name     = "mobile-money-terraform-state"
   remote_state_lock_table_name = "mobile-money-terraform-locks"
   remote_state_key             = "global/terraform.tfstate"
@@ -107,7 +112,7 @@ module "s3" {
   }
 
   project             = var.project
-  environment         = var.environment
+  environment         = local.environment_name
   primary_bucket_name = var.kyc_s3_primary_bucket_name
   replica_bucket_name = var.kyc_s3_replica_bucket_name
 }
@@ -117,7 +122,7 @@ module "vpc" {
   source = "./modules/vpc"
 
   project     = var.project
-  environment = var.environment
+  environment = local.environment_name
   vpc_cidr    = var.vpc_cidr
   az_count    = var.az_count
 }
@@ -127,7 +132,7 @@ module "security" {
   source = "./modules/security"
 
   project     = var.project
-  environment = var.environment
+  environment = local.environment_name
   vpc_id      = module.vpc.vpc_id
   app_port    = var.app_port
 }
@@ -137,7 +142,7 @@ module "database" {
   source = "./modules/database"
 
   project              = var.project
-  environment          = var.environment
+  environment          = local.environment_name
   private_subnet_ids   = module.vpc.private_subnet_ids
   security_group_id    = module.security.database_security_group_id
   db_instance_class    = var.db_instance_class
@@ -153,7 +158,7 @@ module "redis" {
   source = "./modules/redis"
 
   project                  = var.project
-  environment              = var.environment
+  environment              = local.environment_name
   private_subnet_ids       = module.vpc.private_subnet_ids
   security_group_id        = module.security.redis_security_group_id
   redis_node_type          = var.redis_node_type
@@ -165,7 +170,7 @@ module "web" {
   source = "./modules/web"
 
   project               = var.project
-  environment           = var.environment
+  environment           = local.environment_name
   vpc_id                = module.vpc.vpc_id
   public_subnet_ids     = module.vpc.public_subnet_ids
   private_subnet_ids    = module.vpc.private_subnet_ids

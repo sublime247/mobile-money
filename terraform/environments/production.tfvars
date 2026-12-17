@@ -3,7 +3,7 @@
 # High-availability configuration with Multi-AZ database and Redis failover.
 # ──────────────────────────────────────────────────────────────────────────────
 
-environment = "production"
+environment = "prod"
 
 # Networking
 vpc_cidr = "10.0.0.0/16"

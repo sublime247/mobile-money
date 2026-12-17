@@ -78,6 +78,7 @@ variable "database_url" {
 variable "redis_url" {
   description = "Redis connection URL"
   type        = string
+  sensitive   = true
 }
 
 variable "s3_bucket_name" {
