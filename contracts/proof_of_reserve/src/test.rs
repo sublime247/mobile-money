@@ -519,3 +519,67 @@ fn duplicating_a_custodian_key_is_rejected() {
         Err(Ok(ProofOfReserveError::CustodianAlreadyRegistered))
     );
 }
+
+#[test]
+fn custodian_attestation_enforces_monotonic_nonce_and_exposes_reserve_ratio() {
+    let env = Env::default();
+    env.ledger().with_mut(|li| li.timestamp = 2_000);
+    let (client, _admin, _auditors) = setup(&env, 1, 1);
+
+    let custodian = Address::generate(&env);
+    client.register_custodian(&custodian);
+
+    // Nonce 0 must be rejected (0 <= last_nonce == 0).
+    assert_eq!(
+        client.try_submit_custodian_attestation(&custodian, &1_000_000, &1_050_000, &0),
+        Err(Ok(ProofOfReserveError::InvalidNonce))
+    );
+
+    // Nonce 1 succeeds.
+    client.submit_custodian_attestation(&custodian, &1_000_000, &1_050_000, &1);
+    assert_eq!(client.last_nonce(), 1);
+    assert_eq!(client.get_reserve_ratio(), 10_500);
+
+    // Replaying nonce 1 is rejected.
+    assert_eq!(
+        client.try_submit_custodian_attestation(&custodian, &1_000_000, &1_050_000, &1),
+        Err(Ok(ProofOfReserveError::InvalidNonce))
+    );
+
+    // Strictly higher nonce 2 succeeds.
+    client.submit_custodian_attestation(&custodian, &1_000_000, &1_100_000, &2);
+    assert_eq!(client.last_nonce(), 2);
+    assert_eq!(client.get_reserve_ratio(), 11_000);
+
+    // Lower nonce 1 is still rejected.
+    assert_eq!(
+        client.try_submit_custodian_attestation(&custodian, &1_000_000, &1_000_000, &1),
+        Err(Ok(ProofOfReserveError::InvalidNonce))
+    );
+}
+
+#[test]
+fn custodian_attestation_rejects_unauthorized_submitter() {
+    let env = Env::default();
+    env.ledger().with_mut(|li| li.timestamp = 2_000);
+    let (client, _admin, _auditors) = setup(&env, 1, 1);
+
+    let unregistered = Address::generate(&env);
+    let res = client.try_submit_custodian_attestation(&unregistered, &1_000_000, &1_000_000, &1);
+    assert_eq!(res, Err(Ok(ProofOfReserveError::UnauthorizedCustodian)));
+}
+
+#[test]
+#[should_panic]
+fn custodian_attestation_requires_custodian_auth() {
+    let env = Env::default();
+    env.ledger().with_mut(|li| li.timestamp = 2_000);
+    let (client, _admin, _auditors) = setup(&env, 1, 1);
+
+    let custodian = Address::generate(&env);
+    client.register_custodian(&custodian);
+
+    // Clear mocked auths so custodian.require_auth() must fail.
+    env.set_auths(&[]);
+    client.submit_custodian_attestation(&custodian, &1_000_000, &1_000_000, &1);
+}

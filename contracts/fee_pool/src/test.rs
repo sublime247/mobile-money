@@ -401,3 +401,80 @@ fn invalid_fee_bps_cannot_be_proposed() {
     );
     assert!(client.get_pending_fee_update().is_none());
 }
+
+#[test]
+fn test_distribute_zero_total_stake_does_not_panic() {
+    let (env, admin, fee_payer, platform_treasury, token, client) = setup();
+    client.initialize(&admin, &token, &platform_treasury, &0, &3600);
+
+    // Accumulate fees with no providers registered.
+    client.accumulate_fees(&fee_payer, &1_000);
+    assert_eq!(
+        client.try_distribute(),
+        Err(Ok(FeePoolError::NotInitialised))
+    );
+
+    // Register providers with 0% uptime so total_weighted_shares == 0.
+    let p1 = Address::generate(&env);
+    let p2 = Address::generate(&env);
+    client.register_provider(&p1, &1_000_000, &0);
+    client.register_provider(&p2, &2_000_000, &0);
+
+    // Must return NoFeesAvailable cleanly without division-by-zero panic.
+    assert_eq!(
+        client.try_distribute(),
+        Err(Ok(FeePoolError::NoFeesAvailable))
+    );
+    assert_eq!(client.get_state().total_fees, 1_000);
+    assert_eq!(client.get_undistributed_dust(), 0);
+}
+
+#[test]
+fn test_proportional_distribution_rounding_and_dust_across_primes_and_edge_amounts() {
+    let prime_counts: [usize; 7] = [2, 3, 5, 7, 11, 13, 17];
+    let edge_amounts: [i128; 7] = [1, 2, 7, 99, 100, 997, 10_007];
+
+    for &count in &prime_counts {
+        for &deposit in &edge_amounts {
+            let (env, admin, fee_payer, platform_treasury, token, client) = setup();
+            // 0% platform fee so 100% of `deposit` enters the provider pool.
+            client.initialize(&admin, &token, &platform_treasury, &0, &60);
+
+            let mut providers = std::vec::Vec::with_capacity(count);
+            for i in 0..count {
+                let p = Address::generate(&env);
+                // Varied liquidity and uptime to trigger non-trivial integer division dust.
+                let liquidity = 100_000 + (i as i128) * 37_000;
+                let uptime = 50 + ((i as u32 * 7) % 51);
+                client.register_provider(&p, &liquidity, &uptime);
+                providers.push(p);
+            }
+
+            client.accumulate_fees(&fee_payer, &deposit);
+            client.distribute();
+
+            let token_client = TokenClient::new(&env, &token);
+            let mut sum_claimed: i128 = 0;
+            for p in &providers {
+                sum_claimed += token_client.balance(p);
+            }
+
+            let dust = client.get_undistributed_dust();
+            let contract_balance = token_client.balance(&client.address);
+
+            assert!(
+                sum_claimed <= deposit,
+                "distributed shares ({sum_claimed}) exceeded deposited fees ({deposit}) for count={count}"
+            );
+            assert_eq!(
+                sum_claimed + dust,
+                deposit,
+                "sum_claimed + dust must equal deposited fees for count={count}, deposit={deposit}"
+            );
+            assert_eq!(
+                contract_balance, dust,
+                "contract token balance must equal tracked undistributed dust"
+            );
+        }
+    }
+}

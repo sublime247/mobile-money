@@ -26,6 +26,12 @@ export type OracleErrorCode =
   | "NO_REGISTERED_POOLS"
   | "POOL_QUERY_FAILED"
   | "SPREAD_TOO_HIGH"
+  | "STALE_PRICE"
+  | "DEVIATION_TOO_HIGH"
+  | "PRICE_NOT_FOUND"
+  | "INVALID_CONFIG"
+  | "ALREADY_INITIALIZED"
+  | "NOT_INITIALIZED"
   | "UNAVAILABLE"
   | "INVALID_RESPONSE";
 
@@ -35,6 +41,12 @@ const CONTRACT_ERROR_CODES: Record<number, OracleErrorCode> = {
   3: "NO_REGISTERED_POOLS",
   4: "POOL_QUERY_FAILED",
   5: "SPREAD_TOO_HIGH",
+  6: "STALE_PRICE",
+  7: "DEVIATION_TOO_HIGH",
+  8: "PRICE_NOT_FOUND",
+  9: "INVALID_CONFIG",
+  10: "ALREADY_INITIALIZED",
+  11: "NOT_INITIALIZED",
 };
 
 export class OracleError extends Error {

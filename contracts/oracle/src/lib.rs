@@ -6,6 +6,8 @@ use soroban_sdk::{
 };
 
 const ORACLE_POOLS: Symbol = symbol_short!("orc_pools");
+const ORACLE_ADMIN: Symbol = symbol_short!("orc_adm");
+const ORACLE_CONFIG: Symbol = symbol_short!("orc_cfg");
 
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
@@ -16,6 +18,33 @@ pub enum OracleError {
     NoRegisteredPools = 3,
     PoolQueryFailed = 4,
     SpreadTooHigh = 5,
+    StalePrice = 6,
+    DeviationTooHigh = 7,
+    PriceNotFound = 8,
+    InvalidConfig = 9,
+    AlreadyInitialized = 10,
+    NotInitialized = 11,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub enum OracleDataKey {
+    Feeder(Address),
+    Price(Address, Address),
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceConfig {
+    pub max_staleness: u64,
+    pub max_deviation_bps: u32,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PriceFeed {
+    pub price: i128,
+    pub updated_at: u64,
 }
 
 #[contracttype]
@@ -106,6 +135,167 @@ impl OracleContract {
 
         filtered
     }
+
+    /// Initialize the price feed oracle with admin, staleness limit (seconds),
+    /// and maximum allowed single-update deviation (basis points, 1..=10_000).
+    pub fn initialize_feed(
+        env: Env,
+        admin: Address,
+        max_staleness: u64,
+        max_deviation_bps: u32,
+    ) -> Result<(), OracleError> {
+        if env.storage().instance().has(&ORACLE_ADMIN) {
+            return Err(OracleError::AlreadyInitialized);
+        }
+        if max_staleness == 0 || max_deviation_bps == 0 || max_deviation_bps > 10_000 {
+            return Err(OracleError::InvalidConfig);
+        }
+
+        admin.require_auth();
+
+        env.storage().instance().set(&ORACLE_ADMIN, &admin);
+        env.storage().instance().set(
+            &ORACLE_CONFIG,
+            &PriceConfig {
+                max_staleness,
+                max_deviation_bps,
+            },
+        );
+        Ok(())
+    }
+
+    /// Admin-only: authorize or revoke a price feeder address.
+    pub fn set_feeder(env: Env, feeder: Address, authorized: bool) -> Result<(), OracleError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&ORACLE_ADMIN)
+            .ok_or(OracleError::NotInitialized)?;
+        admin.require_auth();
+
+        let key = OracleDataKey::Feeder(feeder);
+        if authorized {
+            env.storage().persistent().set(&key, &true);
+        } else {
+            env.storage().persistent().remove(&key);
+        }
+        Ok(())
+    }
+
+    /// Returns whether `feeder` is authorized to submit price updates.
+    pub fn is_feeder(env: Env, feeder: Address) -> bool {
+        env.storage()
+            .persistent()
+            .get(&OracleDataKey::Feeder(feeder))
+            .unwrap_or(false)
+    }
+
+    /// Admin-only: update staleness and deviation circuit-breaker parameters.
+    pub fn update_config(
+        env: Env,
+        max_staleness: u64,
+        max_deviation_bps: u32,
+    ) -> Result<(), OracleError> {
+        let admin: Address = env
+            .storage()
+            .instance()
+            .get(&ORACLE_ADMIN)
+            .ok_or(OracleError::NotInitialized)?;
+        admin.require_auth();
+
+        if max_staleness == 0 || max_deviation_bps == 0 || max_deviation_bps > 10_000 {
+            return Err(OracleError::InvalidConfig);
+        }
+
+        env.storage().instance().set(
+            &ORACLE_CONFIG,
+            &PriceConfig {
+                max_staleness,
+                max_deviation_bps,
+            },
+        );
+        Ok(())
+    }
+
+    /// Submit a new price for `(asset_in, asset_out)` from an authorized feeder.
+    ///
+    /// Rejects updates that deviate more than `max_deviation_bps` from the
+    /// previous price unless `override_deviation` is `true`.
+    pub fn update_price(
+        env: Env,
+        feeder: Address,
+        asset_in: Address,
+        asset_out: Address,
+        price: i128,
+        override_deviation: bool,
+    ) -> Result<(), OracleError> {
+        feeder.require_auth();
+
+        if !Self::is_feeder(env.clone(), feeder) {
+            return Err(OracleError::Unauthorized);
+        }
+        if price <= 0 {
+            return Err(OracleError::InvalidAmount);
+        }
+
+        let config: PriceConfig = env
+            .storage()
+            .instance()
+            .get(&ORACLE_CONFIG)
+            .ok_or(OracleError::NotInitialized)?;
+
+        let key = OracleDataKey::Price(asset_in, asset_out);
+        if !override_deviation {
+            if let Some(prev) = env.storage().persistent().get::<_, PriceFeed>(&key) {
+                let diff = if price >= prev.price {
+                    price - prev.price
+                } else {
+                    prev.price - price
+                };
+                let deviation_bps = diff.saturating_mul(10_000) / prev.price;
+                if deviation_bps > config.max_deviation_bps as i128 {
+                    return Err(OracleError::DeviationTooHigh);
+                }
+            }
+        }
+
+        let feed = PriceFeed {
+            price,
+            updated_at: env.ledger().timestamp(),
+        };
+        env.storage().persistent().set(&key, &feed);
+        Ok(())
+    }
+
+    /// Read the latest price for `(asset_in, asset_out)`.
+    ///
+    /// Rejects with `OracleError::StalePrice` if
+    /// `ledger.timestamp() - updated_at > max_staleness`.
+    pub fn get_price(
+        env: Env,
+        asset_in: Address,
+        asset_out: Address,
+    ) -> Result<PriceFeed, OracleError> {
+        let config: PriceConfig = env
+            .storage()
+            .instance()
+            .get(&ORACLE_CONFIG)
+            .ok_or(OracleError::NotInitialized)?;
+
+        let key = OracleDataKey::Price(asset_in, asset_out);
+        let feed: PriceFeed = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(OracleError::PriceNotFound)?;
+
+        let age = env.ledger().timestamp().saturating_sub(feed.updated_at);
+        if age > config.max_staleness {
+            return Err(OracleError::StalePrice);
+        }
+
+        Ok(feed)
+    }
 }
 
 impl OracleContract {
@@ -171,7 +361,10 @@ impl OracleContract {
 }
 
 #[cfg(test)]
-mod test {
+mod test;
+
+#[cfg(test)]
+mod pool_tests {
     extern crate std;
 
     use super::*;

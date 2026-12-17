@@ -36,6 +36,8 @@ pub enum BlacklistError {
     Blacklisted = 5,
     /// A non-empty reason is required when blacklisting.
     EmptyReason = 6,
+    /// No pending admin has been proposed.
+    NoPendingAdmin = 7,
 }
 
 // ── Storage ──────────────────────────────────────────────────────────────────
@@ -45,6 +47,8 @@ pub enum BlacklistError {
 pub enum DataKey {
     /// Admin address (instance storage).
     Admin,
+    /// Proposed next admin awaiting acceptance (instance storage).
+    PendingAdmin,
     /// Blacklist entry for an address (persistent storage).
     Entry(Address),
 }
@@ -76,6 +80,24 @@ pub struct AddressBlacklisted {
 pub struct AddressUnblacklisted {
     #[topic]
     pub address: Address,
+}
+
+/// Emitted when the current admin proposes a new admin.
+#[contractevent(topics = ["blacklist", "admin_proposed"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposed {
+    #[topic]
+    pub current_admin: Address,
+    pub pending_admin: Address,
+}
+
+/// Emitted when the pending admin accepts the admin role.
+#[contractevent(topics = ["blacklist", "admin_transferred"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminTransferred {
+    #[topic]
+    pub old_admin: Address,
+    pub new_admin: Address,
 }
 
 // ── Contract ─────────────────────────────────────────────────────────────────
@@ -179,6 +201,67 @@ impl BlacklistContract {
             .ok_or(BlacklistError::NotInitialised)
     }
 
+    /// Returns the pending admin address, if a transfer has been proposed.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Step 1 of two-step admin transfer: current admin proposes `pending_admin`.
+    ///
+    /// Emits `AdminProposed`. The admin role does not change until
+    /// `pending_admin` calls `accept_admin`.
+    pub fn propose_admin(env: Env, pending_admin: Address) -> Result<(), BlacklistError> {
+        let current_admin = Self::require_admin(&env)?;
+
+        env.storage()
+            .instance()
+            .set(&DataKey::PendingAdmin, &pending_admin);
+
+        AdminProposed {
+            current_admin,
+            pending_admin,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
+    /// Step 2 of two-step admin transfer: `pending_admin` accepts the admin role.
+    ///
+    /// Requires `pending_admin.require_auth()`. Updates `Admin`, clears
+    /// `PendingAdmin`, and emits `AdminTransferred`.
+    pub fn accept_admin(env: Env) -> Result<(), BlacklistError> {
+        let old_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(BlacklistError::NotInitialised)?;
+
+        let pending_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::PendingAdmin)
+            .ok_or(BlacklistError::NoPendingAdmin)?;
+
+        pending_admin.require_auth();
+
+        env.storage()
+            .instance()
+            .set(&DataKey::Admin, &pending_admin);
+        env.storage().instance().remove(&DataKey::PendingAdmin);
+        env.storage()
+            .instance()
+            .extend_ttl(TTL_THRESHOLD, TTL_EXTEND_TO);
+
+        AdminTransferred {
+            old_admin,
+            new_admin: pending_admin,
+        }
+        .publish(&env);
+
+        Ok(())
+    }
+
     // ── Internal ─────────────────────────────────────────────────────────────
 
     fn require_admin(env: &Env) -> Result<Address, BlacklistError> {
@@ -196,6 +279,9 @@ impl BlacklistContract {
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod test;
 
 #[cfg(test)]
 mod tests {
