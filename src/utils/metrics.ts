@@ -7,8 +7,12 @@ import {
   Summary,
   collectDefaultMetrics,
 } from "prom-client";
+import { installCardinalityGuard } from "../monitoring/cardinalityGuard";
 
 const register = new Registry();
+
+// Must run before any metric below is created.
+installCardinalityGuard(register);
 
 // Exemplars (trace_id / span_id attached to latency histograms) are only
 // serialized in the OpenMetrics exposition format. Opt-in because it changes

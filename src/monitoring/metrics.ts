@@ -3,6 +3,7 @@ import { parsePhoneNumberFromString } from "libphonenumber-js";
 import { register } from "../utils/metrics";
 
 export { register } from "../utils/metrics";
+export { assertBoundedLabels, UNBOUNDED_LABELS } from "./cardinalityGuard";
 export {
   dbPoolActiveConnections,
   dbPoolIdleConnections,
