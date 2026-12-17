@@ -79,6 +79,11 @@ export function getRequestCount(): number {
   return requestCounter;
 }
 
+/** Per-request fault injection: `x-mock-fault` header or `?fault=` query. */
+function readFault(req: Request): string {
+  return String(req.headers["x-mock-fault"] || req.query?.fault || "");
+}
+
 async function applyChaosMiddleware(
   req: Request,
   res: Response,
@@ -103,7 +108,8 @@ async function applyChaosMiddleware(
 
   if (
     activeChaos.outageMode === "429_rate_limit" ||
-    requestCounter > activeChaos.rateLimitAfter
+    requestCounter > activeChaos.rateLimitAfter ||
+    readFault(req) === "429"
   ) {
     res.set("Retry-After", String(activeChaos.retryAfterSeconds));
     res.status(429).json({
@@ -283,6 +289,22 @@ export function createHorizonMockApp(): express.Application {
   app.post("/transactions", (req: Request, res: Response) => {
     const tx = req.body?.tx || req.query?.tx;
     const forceFail = req.headers["x-mock-tx-fail"] === "true";
+    const fault = readFault(req);
+
+    if (fault === "tx_bad_seq" || fault === "op_underfunded") {
+      return res.status(400).json({
+        type: "https://stellar.org/horizon-errors/transaction_failed",
+        title: "Transaction Failed",
+        status: 400,
+        extras: {
+          envelope_xdr: tx || "mock_xdr",
+          result_codes:
+            fault === "tx_bad_seq"
+              ? { transaction: "tx_bad_seq" }
+              : { transaction: "tx_failed", operations: ["op_underfunded"] },
+        },
+      });
+    }
 
     if (forceFail) {
       return res.status(400).json({
