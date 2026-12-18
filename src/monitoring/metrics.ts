@@ -191,3 +191,11 @@ export const deprecatedRouteHitsTotal = new Counter({
   labelNames: ["route", "client_id"] as const,
   registers: [register],
 });
+
+/** BullMQ stuck-job watchdog metrics (#2649). */
+export const stuckJobsTotal = new Gauge({
+  name: "stuck_jobs_total",
+  help: "Current number of active BullMQ jobs exceeding the stuck-job lease threshold",
+  labelNames: ["queue"] as const,
+  registers: [register],
+});
