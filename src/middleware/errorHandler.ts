@@ -161,7 +161,23 @@ export const errorHandler = (
   const localizedMessage = getLocalizedMessage(errorCode, locale);
   const englishMessage = getLocalizedMessage(errorCode, "en");
 
-  const requestId = err.requestId || (req as any).requestId || undefined;
+  const requestId =
+    err.requestId || (req as any).requestId || (req as any).id || undefined;
+
+  // Middleware normally sets these headers, but echo them here as well so an
+  // error raised before the middleware chain still returns traceable IDs.
+  if (!res.headersSent) {
+    const scoped = req as Request & {
+      requestId?: string;
+      id?: string;
+      correlationId?: string;
+    };
+    const echoedRequestId = scoped.requestId ?? scoped.id;
+    if (echoedRequestId) res.setHeader("X-Request-ID", echoedRequestId);
+    if (scoped.correlationId) {
+      res.setHeader("X-Correlation-ID", scoped.correlationId);
+    }
+  }
 
   logger.error(
     {

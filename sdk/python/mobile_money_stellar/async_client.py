@@ -3,14 +3,23 @@ Asynchronous Python client for Mobile Money Bridge API (asyncio / httpx).
 """
 
 import asyncio
+import email.utils
+from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Union
 
 from .exceptions import (
+    ApiError,
     AuthenticationError,
     BridgeError,
     NotFoundError,
+    RateLimitError,
     ValidationError,
 )
+
+# Methods that are safe to retry automatically. POST is excluded because it
+# mutates state; callers that need POST retries must supply an idempotency key.
+IDEMPOTENT_METHODS = frozenset({"GET", "PUT", "DELETE", "HEAD", "OPTIONS"})
+RETRYABLE_STATUS_CODES = frozenset({429, 503})
 from .models import (
     AuthRequest,
     AuthResponse,
@@ -35,6 +44,9 @@ class AsyncStellarBridgeClient:
         jwt_token: Optional[str] = None,
         timeout: float = 15.0,
         headers: Optional[Dict[str, str]] = None,
+        max_retries: int = 3,
+        retry_base_delay: float = 0.2,
+        retry_max_delay: float = 5.0,
     ):
         if not base_url:
             raise ValidationError("base_url is required")
@@ -43,12 +55,33 @@ class AsyncStellarBridgeClient:
         self.timeout = timeout
         self.headers = headers or {}
         self._custom_transport = None
+        self.max_retries = max(0, int(max_retries))
+        self.retry_base_delay = max(0.0, retry_base_delay)
+        self.retry_max_delay = max(0.0, retry_max_delay)
+        # Persistent httpx client, created by __aenter__ or lazily on first use.
+        self._client: Any = None
 
     async def __aenter__(self) -> "AsyncStellarBridgeClient":
+        if self._client is None:
+            try:
+                import httpx
+
+                self._client = httpx.AsyncClient(timeout=self.timeout)
+            except ImportError:
+                # httpx is optional; the sync fallback handles requests instead.
+                self._client = None
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        pass
+        await self.aclose()
+        return None
+
+    async def aclose(self) -> None:
+        """Close the underlying httpx.AsyncClient, if one is open."""
+        client = self._client
+        self._client = None
+        if client is not None:
+            await client.aclose()
 
     def set_jwt_token(self, token: str) -> None:
         self.jwt_token = token
@@ -66,6 +99,70 @@ class AsyncStellarBridgeClient:
             req_headers["Authorization"] = f"Bearer {self.jwt_token}"
         return req_headers
 
+    @staticmethod
+    def _response_request_id(resp: Any) -> Optional[str]:
+        headers = getattr(resp, "headers", None) or {}
+        return headers.get("x-request-id") or headers.get("x-correlation-id")
+
+    @staticmethod
+    def _retry_after_seconds(resp: Any) -> Optional[float]:
+        """Parse Retry-After as delay-seconds or an HTTP-date; None if absent."""
+        headers = getattr(resp, "headers", None) or {}
+        raw = headers.get("retry-after")
+        if raw is None:
+            return None
+        try:
+            return max(0.0, float(raw))
+        except (TypeError, ValueError):
+            pass
+        try:
+            parsed = email.utils.parsedate_to_datetime(str(raw))
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if parsed is None:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return max(0.0, (parsed - datetime.now(timezone.utc)).total_seconds())
+
+    def _raise_for_status(self, resp: Any, request_id: Optional[str]) -> None:
+        status = resp.status_code
+        message = getattr(resp, "text", "") or f"HTTP {status}"
+        if status == 400:
+            raise ValidationError(message, request_id=request_id)
+        if status == 401:
+            raise AuthenticationError(message, request_id=request_id)
+        if status == 404:
+            raise NotFoundError(message, request_id=request_id)
+        if status == 429:
+            raise RateLimitError(
+                message,
+                request_id=request_id,
+                retry_after=self._retry_after_seconds(resp),
+            )
+        raise ApiError(message, status_code=status, request_id=request_id)
+
+    async def _request_via_sync_client(
+        self,
+        method: str,
+        path: str,
+        params: Optional[Dict[str, Any]],
+        data: Optional[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        # Fallback for environments where httpx is not installed.
+        from .client import StellarBridgeClient
+
+        sync_client = StellarBridgeClient(
+            base_url=self.base_url,
+            jwt_token=self.jwt_token,
+            timeout=self.timeout,
+            headers=self.headers,
+        )
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(
+            None, sync_client._request, method, path, params, data
+        )
+
     async def _request(
         self,
         method: str,
@@ -80,39 +177,66 @@ class AsyncStellarBridgeClient:
 
         try:
             import httpx
-
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
-                url = f"{self.base_url}{path}"
-                resp = await client.request(
-                    method=method,
-                    url=url,
-                    params=params,
-                    json=data,
-                    headers=self._get_headers(),
-                )
-                if resp.status_code == 400:
-                    raise ValidationError(resp.text)
-                elif resp.status_code == 401:
-                    raise AuthenticationError(resp.text)
-                elif resp.status_code == 404:
-                    raise NotFoundError(resp.text)
-                elif resp.status_code >= 400:
-                    raise BridgeError(resp.text, status_code=resp.status_code)
-                return resp.json()
         except ImportError:
-            # Fallback for environments where httpx is not yet installed
-            from .client import StellarBridgeClient
+            return await self._request_via_sync_client(method, path, params, data)
 
-            sync_client = StellarBridgeClient(
-                base_url=self.base_url,
-                jwt_token=self.jwt_token,
-                timeout=self.timeout,
-                headers=self.headers,
-            )
-            loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(
-                None, sync_client._request, method, path, params, data
-            )
+        # When used as `async with`, __aenter__ owns a persistent client that
+        # __aexit__ closes. Outside a context manager, create and close a
+        # short-lived client per request so no resources leak.
+        client = self._client
+        owns_client = client is None
+        if owns_client:
+            client = httpx.AsyncClient(timeout=self.timeout)
+
+        url = f"{self.base_url}{path}"
+        retryable = method.upper() in IDEMPOTENT_METHODS
+        attempt = 0
+        backoff = self.retry_base_delay
+
+        try:
+            while True:
+                try:
+                    resp = await client.request(
+                        method=method,
+                        url=url,
+                        params=params,
+                        json=data,
+                        headers=self._get_headers(),
+                    )
+                except httpx.TransportError as exc:
+                    if retryable and attempt < self.max_retries:
+                        await asyncio.sleep(min(backoff, self.retry_max_delay))
+                        attempt += 1
+                        backoff *= 2
+                        continue
+                    raise ApiError(
+                        f"Network request failed: {exc}",
+                        code="NETWORK_ERROR",
+                    ) from exc
+
+                request_id = self._response_request_id(resp)
+                if (
+                    retryable
+                    and resp.status_code in RETRYABLE_STATUS_CODES
+                    and attempt < self.max_retries
+                ):
+                    retry_after = self._retry_after_seconds(resp)
+                    wait = (
+                        retry_after
+                        if retry_after is not None
+                        else min(backoff, self.retry_max_delay)
+                    )
+                    await asyncio.sleep(wait)
+                    attempt += 1
+                    backoff *= 2
+                    continue
+
+                if resp.status_code >= 400:
+                    self._raise_for_status(resp, request_id)
+                return resp.json()
+        finally:
+            if owns_client:
+                await client.aclose()
 
     async def auth(
         self,

@@ -14,6 +14,8 @@ groups:
           (mobile_money_provider_float_runway_hours < 24)
           or on (provider, currency)
           (mobile_money_provider_float_balance{provider=~"mtn|orange|airtel|mpesa"} <= 0)
+        # Suppress transient balance spikes before paging the on-call engineer.
+        for: 5m
         labels:
           severity: warning
         annotations:

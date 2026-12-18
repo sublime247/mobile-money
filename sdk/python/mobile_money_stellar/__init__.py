@@ -5,9 +5,11 @@ mobile_money_stellar - Official Python SDK for Stellar Mobile Money Bridge.
 from .async_client import AsyncStellarBridgeClient
 from .client import StellarBridgeClient
 from .exceptions import (
+    ApiError,
     AuthenticationError,
     BridgeError,
     NotFoundError,
+    RateLimitError,
     ValidationError,
 )
 from .models import (
@@ -31,6 +33,8 @@ __all__ = [
     "ValidationError",
     "AuthenticationError",
     "NotFoundError",
+    "RateLimitError",
+    "ApiError",
     "AuthRequest",
     "AuthResponse",
     "CustomerRequest",

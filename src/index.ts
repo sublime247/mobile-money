@@ -189,6 +189,14 @@ logStellarNetwork();
 
 const app = express();
 app.set("trust proxy", getSessionTrustProxy());
+
+// Establish trace context before any middleware that can reject a request
+// (body parsing, security checks, rate limits). This guarantees every HTTP
+// response, including 4xx/5xx errors, carries the same X-Request-ID and
+// X-Correlation-ID that structured logs are stamped with.
+app.use(requestId);
+app.use(correlationIdMiddleware);
+
 const PORT = process.env.PORT || 3000;
 const SHUTDOWN_TIMEOUT_MS = parseInt(
   process.env.SHUTDOWN_TIMEOUT_MS || "10000",
@@ -268,8 +276,6 @@ app.use(jsonDepthGuard());
 app.use(sanitizationMiddleware);
 // app.use(rateLimitMiddleware);
 app.use(responseTime);
-app.use(requestId);
-app.use(correlationIdMiddleware);
 app.use(readReplicaRoutingMiddleware);
 app.use(i18nMiddleware);
 // Block requests from blacklisted IPs as early as possible — before any

@@ -1,4 +1,5 @@
 import logger, { requestContext } from "../utils/logger";
+import { runWithRequestContext } from "../utils/requestContext";
 
 export interface WebSocketMessage {
   type: string;
@@ -33,7 +34,7 @@ export function logWebSocketDispatch(message: WebSocketMessage): void {
     return;
 
   // The payment's original correlation ID takes precedence over a callback's context.
-  requestContext.run(
+  runWithRequestContext(
     {
       trace_id:
         requestContext.getStore()?.trace_id ?? message.correlation_id ?? "",
