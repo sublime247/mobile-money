@@ -85,6 +85,17 @@ export class PaymentLinkModel {
       [id],
     );
   }
+
+  async markAsUsedIfAvailable(id: string): Promise<boolean> {
+    const result = await pool.query(
+      `UPDATE payment_links 
+       SET is_used = true 
+       WHERE id = $1 AND is_used = false
+       RETURNING id`,
+      [id],
+    );
+    return result.rows.length > 0;
+  }
 }
 
 function mapPaymentLinkRow(row: PaymentLinkRow): PaymentLink {
