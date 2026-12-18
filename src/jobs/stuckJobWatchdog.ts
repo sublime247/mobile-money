@@ -2,8 +2,10 @@ import { Queue } from "bullmq";
 import logger from "../utils/logger";
 import { withSingletonLock } from "./jobLock";
 import { transactionQueue } from "../queue/transactionQueue";
+import { webhookRetryQueue } from "../queue/webhookRetryQueue";
 import { deadLetterQueue } from "../queue/dlq";
 import { notifySlackAlert } from "../services/loggers";
+import { stuckJobsTotal } from "../monitoring/metrics";
 
 export interface StuckJobRecoveryResult {
   jobId: string;
@@ -19,8 +21,8 @@ export interface StuckJobWatchdogOptions {
   onAlert?: (recovered: StuckJobRecoveryResult[]) => Promise<void> | void;
 }
 
-export const DEFAULT_STUCK_JOB_THRESHOLD_MS = 10 * 60 * 1000; // 10 minutes
-export const DEFAULT_WATCHDOG_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+export const DEFAULT_STUCK_JOB_THRESHOLD_MS = 5 * 60 * 1000; // 5 minutes
+export const DEFAULT_WATCHDOG_INTERVAL_MS = 60 * 1000; // 60 seconds
 
 let watchdogTimer: NodeJS.Timeout | null = null;
 
@@ -113,6 +115,8 @@ export async function inspectAndRecoverStuckJobs(
       }
     }
 
+    stuckJobsTotal.set({ queue: queue.name }, recovered.length);
+
     if (recovered.length > 0) {
       logger.warn(
         { count: recovered.length, queue: queue.name },
@@ -177,14 +181,18 @@ export async function notifyOperationsAlert(
 export async function runStuckJobWatchdog(
   options: StuckJobWatchdogOptions = {},
 ): Promise<StuckJobRecoveryResult[]> {
-  const envThreshold = process.env.STUCK_JOB_TIMEOUT_MS
-    ? Number.parseInt(process.env.STUCK_JOB_TIMEOUT_MS, 10)
+  const rawThreshold =
+    process.env.STUCK_JOB_THRESHOLD_MS ?? process.env.STUCK_JOB_TIMEOUT_MS;
+  const envThreshold = rawThreshold
+    ? Number.parseInt(rawThreshold, 10)
     : undefined;
   const thresholdMs =
     options.thresholdMs ??
-    (Number.isFinite(envThreshold) ? envThreshold! : DEFAULT_STUCK_JOB_THRESHOLD_MS);
+    (Number.isFinite(envThreshold)
+      ? envThreshold!
+      : DEFAULT_STUCK_JOB_THRESHOLD_MS);
 
-  const targetQueues = options.queues ?? [transactionQueue];
+  const targetQueues = options.queues ?? [transactionQueue, webhookRetryQueue];
   const allRecovered: StuckJobRecoveryResult[] = [];
 
   for (const queue of targetQueues) {
@@ -213,14 +221,18 @@ export function startStuckJobWatchdog(
   const envInterval = process.env.STUCK_JOB_WATCHDOG_INTERVAL_MS
     ? Number.parseInt(process.env.STUCK_JOB_WATCHDOG_INTERVAL_MS, 10)
     : undefined;
-  const configuredInterval =
-    Number.isFinite(envInterval) ? envInterval! : intervalMs;
+  const configuredInterval = Number.isFinite(envInterval)
+    ? envInterval!
+    : intervalMs;
 
   watchdogTimer = setInterval(() => {
     void withSingletonLock("stuck-job-watchdog", () =>
       runStuckJobWatchdog(options),
     ).catch((err) => {
-      logger.error("[stuck-watchdog] Scheduled watchdog execution failed:", err);
+      logger.error(
+        "[stuck-watchdog] Scheduled watchdog execution failed:",
+        err,
+      );
     });
   }, configuredInterval);
 
