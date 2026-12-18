@@ -8,17 +8,15 @@ import Transport from "winston-transport";
 import DailyRotateFile from "winston-daily-rotate-file";
 import { getCountries, getCountryCallingCode } from "libphonenumber-js";
 import { REDACT_KEYS } from "./redact";
-import { AsyncLocalStorage } from "async_hooks";
+import { requestContext } from "./requestContext";
 import {
   momoProviderRequestDurationSeconds,
   momoProviderErrorsTotal,
 } from "./metrics";
 
-export const requestContext = new AsyncLocalStorage<{
-  trace_id: string;
-  /** X-Correlation-ID propagated across services for a single logical request (#1996). */
-  correlation_id?: string;
-}>();
+// Backwards compatibility: existing middleware/workers import the store from
+// here. The canonical definition lives in utils/requestContext.ts.
+export { requestContext } from "./requestContext";
 
 /**
  * Centralized Winston Structured Logger
@@ -28,6 +26,8 @@ export const requestContext = new AsyncLocalStorage<{
  *   level       – uppercase string (INFO, ERROR, …)
  *   instance_id – hostname + PID, stable per process
  *   trace_id    – populated by callers via child() or request context
+ *   requestId   – X-Request-ID of the current hop, injected via ALS mixin
+ *   correlation_id – X-Correlation-ID of the logical request, when present
  *   service     – service name from SERVICE_NAME env var
  *
  * Transport:
@@ -406,6 +406,9 @@ function enrichInfo(): winston.Logform.Format {
     }
     if (store?.correlation_id) {
       info.correlation_id = store.correlation_id;
+    }
+    if (store?.requestId) {
+      info.requestId = store.requestId;
     }
     info.service = SERVICE_NAME;
     info.instance_id = INSTANCE_ID;

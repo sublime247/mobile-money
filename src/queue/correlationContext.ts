@@ -32,6 +32,7 @@
 
 import { randomUUID } from "crypto";
 import { requestContext } from "../utils/logger";
+import { runWithRequestContext } from "../utils/requestContext";
 import { getCurrentCorrelationId } from "../middleware/correlationId";
 
 /** Job-data key carrying the propagated correlation ID. */
@@ -86,7 +87,7 @@ export async function withJobCorrelationContext<T>(
   const correlationId = correlationIdFromJob(data) ?? randomUUID();
   const existingStore = requestContext.getStore();
 
-  return requestContext.run(
+  return runWithRequestContext(
     {
       trace_id: existingStore?.trace_id ?? correlationId,
       correlation_id: correlationId,

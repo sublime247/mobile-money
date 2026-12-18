@@ -12,6 +12,7 @@ import {
 } from "../middleware/timeout";
 import { responseTime } from "../middleware/responseTime";
 import { requestId } from "../middleware/requestId";
+import { correlationIdMiddleware } from "../middleware/correlationId";
 import {
   apiVersionMiddleware,
   validateVersionMiddleware,
@@ -92,6 +93,7 @@ export function configureMiddlewareChain(
   } = options;
 
   app.use(requestId);
+  app.use(correlationIdMiddleware);
   app.use(responseTime);
   app.use(metricsMiddleware);
   app.use(tracingMetricsMiddleware);

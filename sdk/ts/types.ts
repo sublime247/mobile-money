@@ -100,6 +100,8 @@ export interface DepositParams {
   provider?: string;
   /** Client domain */
   clientDomain?: string;
+  /** Caller-supplied idempotency key. A UUID v4 is generated when omitted. */
+  idempotencyKey?: string;
 }
 
 export interface DepositResult {

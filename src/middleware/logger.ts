@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from "express";
 import { UAParser } from "ua-parser-js";
-import logger, { childLogger, requestContext } from "../utils/logger";
+import logger, { childLogger } from "../utils/logger";
+import { runWithRequestContext } from "../utils/requestContext";
 
 /**
  * Request pathname without query string (avoids logging ?api_key=…, ?token=…, etc.).
@@ -108,7 +109,7 @@ export function requestLogger(
     (req.headers["x-request-id"] as string | undefined);
 
   if (traceId) {
-    requestContext.run({ trace_id: traceId }, () => next());
+    runWithRequestContext({ trace_id: traceId }, () => next());
   } else {
     next();
   }

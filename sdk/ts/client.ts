@@ -55,6 +55,33 @@ export function apiResponseInterceptor(response: {
   }
 }
 
+const IDEMPOTENCY_KEY_HEADER = "Idempotency-Key";
+
+/** Generate a UUID v4 using Web Crypto, available in browsers and Node 18+. */
+function generateUuidV4(): string {
+  const webCrypto = (globalThis as unknown as {
+    crypto?: {
+      randomUUID?: () => string;
+      getRandomValues?: (array: Uint8Array) => Uint8Array;
+    };
+  }).crypto;
+
+  if (webCrypto?.randomUUID) return webCrypto.randomUUID();
+
+  const bytes = new Uint8Array(16);
+  if (webCrypto?.getRandomValues) {
+    webCrypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 export class StellarBridgeClient {
   private readonly baseUrl: string;
   private jwtToken?: string;
@@ -96,6 +123,32 @@ export class StellarBridgeClient {
     if (this.jwtToken) {
       headers["Authorization"] = `Bearer ${this.jwtToken}`;
     }
+    return headers;
+  }
+
+  /**
+   * Headers for a mutating SEP-24 call. A caller-supplied key (per call or at
+   * client construction) is never replaced; otherwise a UUID v4 is generated.
+   * The returned object is handed to the transport once, so automatic retries
+   * reuse the exact same key.
+   */
+  private getMutatingHeaders(idempotencyKey?: string): Record<string, string> {
+    const headers = this.getAuthHeaders();
+    const lowerHeader = IDEMPOTENCY_KEY_HEADER.toLowerCase();
+
+    const supplied = idempotencyKey?.trim();
+    if (supplied) {
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === lowerHeader) delete headers[key];
+      }
+      headers[IDEMPOTENCY_KEY_HEADER] = supplied;
+      return headers;
+    }
+
+    if (Object.keys(headers).some((key) => key.toLowerCase() === lowerHeader)) {
+      return headers;
+    }
+    headers[IDEMPOTENCY_KEY_HEADER] = generateUuidV4();
     return headers;
   }
 
@@ -235,7 +288,7 @@ export class StellarBridgeClient {
     const response = await this.transport.request<{ url: string; id: string; status?: string }>({
       method: "POST",
       url: `${this.baseUrl}/sep24/transactions/deposit/interactive`,
-      headers: this.getAuthHeaders(),
+      headers: this.getMutatingHeaders(params.idempotencyKey),
       body: {
         asset_code: params.assetCode,
         account: params.account,
@@ -296,7 +349,7 @@ export class StellarBridgeClient {
     const response = await this.transport.request<{ url: string; id: string; status?: string }>({
       method: "POST",
       url: `${this.baseUrl}/sep24/transactions/withdraw/interactive`,
-      headers: this.getAuthHeaders(),
+      headers: this.getMutatingHeaders(params.idempotencyKey),
       body: {
         asset_code: params.assetCode,
         account: params.account,
