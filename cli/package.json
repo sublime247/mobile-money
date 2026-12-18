@@ -9,7 +9,7 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/index.ts",
-    "test": "tsx --test src/**/*.test.ts"
+    "test": "tsx --test src/**/*.test.ts tests/**/*.test.ts"
   },
   "dependencies": {
     "@stellar/stellar-sdk": "^17.0.1",

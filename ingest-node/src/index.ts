@@ -184,6 +184,7 @@ function syncBackpressureMetrics(): void {
 // ---------------------------------------------------------------------------
 
 const CallbackSchema = z.object({
+  eventId: z.string().min(1).max(128),
   event_type: z.string().min(1).max(64),
   provider: z.string().min(1).max(32),
   reference: z.string().min(1).max(128),
@@ -195,6 +196,27 @@ const CallbackSchema = z.object({
 });
 
 type CallbackPayload = z.infer<typeof CallbackSchema>;
+
+// Fastify-level JSON schema attached to the /ingest route. This runs
+// before the handler (and before Zod's safeParse) so malformed bodies
+// are rejected by Fastify's own validator with a 400 before any
+// business logic executes. eventId and provider are required here
+// per the ingestion contract — missing either must never reach publish().
+const ingestBodySchema = {
+  type: "object",
+  required: ["eventId", "provider", "event_type", "reference", "amount", "currency", "status", "timestamp"],
+  properties: {
+    eventId: { type: "string", minLength: 1, maxLength: 128 },
+    provider: { type: "string", minLength: 1, maxLength: 32 },
+    event_type: { type: "string", minLength: 1, maxLength: 64 },
+    reference: { type: "string", minLength: 1, maxLength: 128 },
+    amount: { type: "number", exclusiveMinimum: 0 },
+    currency: { type: "string", minLength: 3, maxLength: 3 },
+    status: { type: "string", enum: ["pending", "success", "failed"] },
+    timestamp: { type: "string", format: "date-time" },
+    metadata: { type: "object" },
+  },
+} as const;
 
 // ---------------------------------------------------------------------------
 // Redis Connection Pool
@@ -444,6 +466,8 @@ async function publish(payload: CallbackPayload): Promise<void> {
       return client.xadd(
         REDIS_STREAM,
         "*", // auto-generate message ID
+        "eventId",
+        payload.eventId,
         "event_type",
         payload.event_type,
         "provider",
@@ -498,7 +522,6 @@ const app = Fastify({
   logger: false, // disable for benchmark — logging adds latency
   trustProxy: true,
 });
-app.register(fastifyRateLimit, { max: 100, timeWindow: 60000 });
 
 // Verify the signature over the exact bytes received, before any JSON parsing.
 if (WEBHOOK_SECRET) {
@@ -523,7 +546,30 @@ if (WEBHOOK_SECRET) {
   );
 }
 
-app.post<{ Body: unknown }>("/ingest", async (req, reply) => {
+// Rate limiting is Redis-backed so limits are enforced consistently
+// across horizontally-scaled instances rather than per-process memory.
+// Falls back to in-memory store if REDIS_ENABLED=false (e.g. local/test).
+const rateLimitRedis = REDIS_ENABLED ? new Redis(REDIS_URL, { lazyConnect: true }) : undefined;
+
+app.register(fastifyRateLimit, {
+  max: parseInt(process.env.RATE_LIMIT_MAX || "100"),
+  timeWindow: parseInt(process.env.RATE_LIMIT_WINDOW_MS || "60000"),
+  redis: rateLimitRedis,
+  errorResponseBuilder: (_req, context) => ({
+    error: "rate_limit_exceeded",
+    message: `Rate limit exceeded, retry in ${context.after}`,
+    statusCode: 429,
+    limit: context.max,
+  }),
+});
+
+// Registered inside after() so the /ingest route attaches once the
+// rate-limit plugin's onRoute hook is installed — registering it
+// synchronously right after app.register() would silently skip rate
+// limiting, since fastify-plugin's hook isn't wired until the
+// registration promise settles.
+app.after(() => {
+app.post<{ Body: unknown }>("/ingest", { schema: { body: ingestBodySchema } }, async (req, reply) => {
   const requestStart = process.hrtime.bigint();
   const receivedAt = new Date().toISOString();
 
@@ -604,6 +650,7 @@ app.post<{ Body: unknown }>("/ingest", async (req, reply) => {
     backpressure.release();
     syncBackpressureMetrics();
   }
+});
 });
 
 const healthHandler = async (_req: unknown, reply: any) => {
@@ -730,7 +777,13 @@ process.on("SIGINT", () => {
     .catch(() => process.exit(1));
 });
 
-main().catch((err) => {
-  console.error("[ingest-node] fatal:", err);
-  process.exit(1);
-});
+// Guard so importing this module from tests (via `app`/`main` exports)
+// doesn't also bind the HTTP port / connect to Redis-NATS as a side effect.
+if (require.main === module) {
+  main().catch((err) => {
+    console.error("[ingest-node] fatal:", err);
+    process.exit(1);
+  });
+}
+
+export { app, CallbackSchema, ingestBodySchema };

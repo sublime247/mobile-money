@@ -180,6 +180,27 @@ test("ESM and CommonJS build artifacts can be imported and executed", async () =
   assert.strictEqual(typeof cjsClient.initiateDeposit, "function");
 });
 
+test("import() and createRequire()() expose identical public exports (#2697)", async () => {
+  const esmModule = await import("../dist/index.js");
+  const { createRequire } = await import("node:module");
+  const require = createRequire(import.meta.url);
+  const cjsModule = require("../dist/index.cjs");
+
+  const esmKeys = Object.keys(esmModule).sort();
+  const cjsKeys = Object.keys(cjsModule).sort();
+
+  assert.ok(esmKeys.length > 0, "ESM build must export something");
+  assert.deepEqual(cjsKeys, esmKeys, "CJS and ESM builds must expose the same export names");
+
+  for (const key of esmKeys) {
+    assert.strictEqual(
+      typeof cjsModule[key],
+      typeof esmModule[key],
+      `export "${key}" must have the same type in both builds`
+    );
+  }
+});
+
 test("listTransactions follows next_cursor and honours maxItems", async () => {
   const { StellarBridgeClient } = await import("../ts/client.ts");
   const client = new StellarBridgeClient({ baseUrl: "https://api.example.com" });
