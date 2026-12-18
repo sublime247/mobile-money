@@ -6,7 +6,7 @@ import { KYCController } from "../controllers/kycController";
 import { KycWebhookController } from "../controllers/kycWebhookController";
 import { authenticateToken } from "../middleware/auth";
 import { upload, uploadErrorMessages } from "../middleware/upload";
-import { uploadToS3 } from "../services/s3Upload";
+import { hasValidMagicBytes, uploadToS3 } from "../services/s3Upload";
 import KYCService, { DocumentType } from "../services/kyc";
 import { Request, Response } from "express";
 import { ERROR_CODES } from "../constants/errorCodes";
@@ -45,6 +45,13 @@ function validateUploadFile(file: Express.Multer.File): {
   const hasAllowedExtension = allowedExtensions.some((ext) =>
     filename.endsWith(ext),
   );
+
+  if (!hasValidMagicBytes(file)) {
+    return {
+      valid: false,
+      error: "Invalid file signature. Upload a JPEG, PNG, or PDF document.",
+    };
+  }
 
   if (!hasAllowedMimeType && !hasAllowedExtension) {
     return {
