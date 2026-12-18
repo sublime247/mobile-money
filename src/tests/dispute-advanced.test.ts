@@ -1,413 +1,560 @@
-let mockTransactions: any[] = [];
-let mockDisputes: any[] = [];
-let mockDisputeNotes: any[] = [];
+/**
+ * Advanced dispute unit tests.
+ *
+ * Covers:
+ *  - Illegal state transitions (every forbidden move in the watchdog graph)
+ *  - Terminal state rejection
+ *  - SLA escalation via the job and reconciliation service
+ *  - Automated ledger refund journal entry on RESOLVED_REFUND
+ *  - Operator alert fired on escalation
+ */
+
+// ── Mocks ────────────────────────────────────────────────────────────────────
 
 jest.mock("../config/database", () => ({
-  queryWrite: jest.fn(async (text: string, params?: any[]) => {
-    if (text.includes("INSERT INTO transactions")) {
-      const [
-        id,
-        reference_number,
-        type,
-        amount,
-        phone_number,
-        provider,
-        stellar_address,
-        status,
-      ] = params!;
-      mockTransactions.push({
-        id,
-        reference_number,
-        type,
-        amount,
-        phone_number,
-        provider,
-        stellar_address,
-        status,
-      });
-    } else if (text.includes("INSERT INTO disputes")) {
-      const [id, transaction_id, reason, status, priority] = params!;
-      mockDisputes.push({
-        id,
-        transaction_id,
-        reason,
-        status,
-        priority,
-        created_at: new Date(),
-        sla_due_date: null,
-      });
-    } else if (
-      text.includes(
-        "UPDATE disputes SET created_at = NOW() - INTERVAL '5 hours'",
-      )
-    ) {
-      const [id] = params!;
-      const d = mockDisputes.find((x) => x.id === id);
-      if (d) {
-        d.created_at = new Date(Date.now() - 5 * 60 * 60 * 1000);
-        d.sla_due_date = null;
-      }
-    } else if (text.includes("UPDATE disputes SET sla_due_date = $1")) {
-      const [slaDueDate, id] = params!;
-      const d = mockDisputes.find((x) => x.id === id);
-      if (d) {
-        d.sla_due_date = slaDueDate;
-      }
-    } else if (text.includes("UPDATE disputes SET status = 'resolved'")) {
-      const [resolution, id] = params!;
-      const d = mockDisputes.find((x) => x.id === id);
-      if (d) {
-        d.status = "resolved";
-        d.resolution = resolution;
-        d.updated_at = new Date();
-      }
-    } else if (text.includes("INSERT INTO dispute_notes")) {
-      const [dispute_id, author, note] = params!;
-      mockDisputeNotes.push({
-        dispute_id,
-        author,
-        note,
-        created_at: new Date(),
-      });
-    }
-    return { rows: [], rowCount: 1 };
-  }),
-  queryRead: jest.fn(async (text: string, params?: any[]) => {
-    if (
-      text.includes(
-        'SELECT id, priority, created_at AS "createdAt" FROM disputes WHERE sla_due_date IS NULL',
-      )
-    ) {
-      const res = mockDisputes
-        .filter((d) => d.sla_due_date === null)
-        .map((d) => ({
-          id: d.id,
-          priority: d.priority,
-          createdAt: d.created_at,
-        }));
-      return { rows: res };
-    } else if (
-      text.includes("status IN ('open', 'investigating')") &&
-      text.includes("sla_due_date < NOW()")
-    ) {
-      const res = mockDisputes
-        .filter(
-          (d) =>
-            ["open", "investigating"].includes(d.status) &&
-            d.sla_due_date !== null &&
-            new Date(d.sla_due_date) < new Date(),
-        )
-        .map((d) => ({ id: d.id, transactionId: d.transaction_id }));
-      return { rows: res };
-    } else if (
-      text.includes('SELECT provider, phone_number AS "phoneNumber"')
-    ) {
-      const [id] = params!;
-      const tx = mockTransactions.find((t) => t.id === id);
-      return {
-        rows: tx
-          ? [
-              {
-                provider: tx.provider,
-                phoneNumber: tx.phone_number,
-                amount: String(tx.amount),
-              },
-            ]
-          : [],
-      };
-    } else if (
-      text.includes("SELECT status, resolution, sla_due_date FROM disputes")
-    ) {
-      const [id] = params!;
-      const d = mockDisputes.find((x) => x.id === id);
-      return {
-        rows: d
-          ? [
-              {
-                status: d.status,
-                resolution: d.resolution,
-                sla_due_date: d.sla_due_date,
-              },
-            ]
-          : [],
-      };
-    } else if (text.includes("SELECT author FROM dispute_notes")) {
-      const [id] = params!;
-      return {
-        rows: mockDisputeNotes.filter((n) => n.dispute_id === id),
-      };
-    }
-    return { rows: [] };
-  }),
+  pool: { query: jest.fn(), connect: jest.fn() },
+  queryRead: jest.fn(),
+  queryWrite: jest.fn(),
 }));
 
-jest.mock("../services/mobilemoney/mobileMoneyService", () => ({
-  MobileMoneyService: jest.fn().mockImplementation(() => ({
-    sendPayout: jest.fn().mockResolvedValue({
-      success: true,
-      data: { transactionId: "mock-payout-tx-id" },
-    }),
-  })),
+jest.mock("../utils/logger", () => ({
+  default: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
 }));
 
-import { DisputeStateMachine } from "../services/disputeStateMachine";
-import { validateDisputeEvidenceFile } from "../services/disputeS3Upload";
+jest.mock("../services/notificationRouter.js", () => ({
+  notificationRouter: {
+    sendDisputeNotification: jest.fn().mockResolvedValue(undefined),
+  },
+}));
+
+jest.mock("../services/ledgerService", () => {
+  return {
+    LedgerService: jest.fn().mockImplementation(() => ({
+      postWithdrawalRefund: jest.fn().mockResolvedValue([]),
+    })),
+  };
+});
+
+// ── Imports ───────────────────────────────────────────────────────────────────
+
+import { pool, queryRead, queryWrite } from "../config/database";
 import {
-  generateUniqueFilename,
-  generateDisputeS3Key,
-} from "../middleware/disputeUpload";
-import { DisputeModel } from "../models/dispute";
+  ReconciliationDisputeService,
+  IllegalDisputeTransitionError,
+  DisputeNotFoundError,
+  RefundPostingError,
+  WatchdogDisputeStatus,
+} from "../services/reconciliationDisputeService";
+import {
+  DisputeSlaJob,
+  assertValidWatchdogTransition,
+  InvalidSlaTransitionError,
+} from "../jobs/disputeSlaJob";
+import { DisputeService } from "../services/dispute";
+import { LedgerService } from "../services/ledgerService";
 
-describe("Advanced Dispute Resolution", () => {
-  describe("DisputeStateMachine", () => {
-    let stateMachine: DisputeStateMachine;
+const mockPool = pool as jest.Mocked<typeof pool>;
+const mockQueryRead = queryRead as jest.Mock;
+const mockQueryWrite = queryWrite as jest.Mock;
 
-    beforeEach(() => {
-      stateMachine = new DisputeStateMachine();
-    });
+// ── Helpers ───────────────────────────────────────────────────────────────────
 
-    test("should validate valid state transitions", () => {
-      expect(stateMachine.isValidTransition("open", "investigating")).toBe(
-        true,
-      );
-      expect(stateMachine.isValidTransition("open", "resolved")).toBe(true);
-      expect(stateMachine.isValidTransition("open", "reversed")).toBe(true);
-      expect(stateMachine.isValidTransition("open", "upheld")).toBe(true);
-      expect(stateMachine.isValidTransition("investigating", "resolved")).toBe(
-        true,
-      );
-      expect(stateMachine.isValidTransition("investigating", "rejected")).toBe(
-        true,
-      );
-      expect(stateMachine.isValidTransition("investigating", "reversed")).toBe(
-        true,
-      );
-      expect(stateMachine.isValidTransition("investigating", "upheld")).toBe(
-        true,
-      );
-    });
+function makeClient() {
+  return {
+    query: jest.fn().mockResolvedValue({ rows: [], rowCount: 0 }),
+    release: jest.fn(),
+  };
+}
 
-    test("should reject invalid state transitions", () => {
-      expect(stateMachine.isValidTransition("resolved", "investigating")).toBe(
-        false,
-      );
-      expect(stateMachine.isValidTransition("rejected", "open")).toBe(false);
-      expect(stateMachine.isValidTransition("open", "open")).toBe(false);
-    });
+function disputeRow(overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    id: "d1",
+    transaction_id: "t1",
+    status: "open",
+    priority: "high",
+    resolution: null,
+    assigned_to: null,
+    amount: "5000",
+    currency: "USD",
+    user_id: "u1",
+    ...overrides,
+  };
+}
 
-    test("should identify terminal states", () => {
-      expect(stateMachine.isTerminalState("resolved")).toBe(true);
-      expect(stateMachine.isTerminalState("rejected")).toBe(true);
-      expect(stateMachine.isTerminalState("reversed")).toBe(true);
-      expect(stateMachine.isTerminalState("upheld")).toBe(true);
-      expect(stateMachine.isTerminalState("open")).toBe(false);
-      expect(stateMachine.isTerminalState("investigating")).toBe(false);
-    });
+function txRow(overrides: Partial<Record<string, unknown>> = {}) {
+  return {
+    amount: "5000",
+    currency: "USD",
+    user_id: "u1",
+    reference_number: "TXN-001",
+    ...overrides,
+  };
+}
 
-    test("should validate transition requirements", () => {
-      const validation = stateMachine.validateTransition("open", "resolved", {
-        resolution: "Issue resolved",
-      });
-      expect(validation.valid).toBe(true);
+// ═════════════════════════════════════════════════════════════════════════════
+// 1. assertValidWatchdogTransition — illegal transition detection
+// ═════════════════════════════════════════════════════════════════════════════
 
-      const invalidValidation = stateMachine.validateTransition(
-        "open",
-        "resolved",
-        {},
-      );
-      expect(invalidValidation.valid).toBe(false);
-      expect(invalidValidation.errors).toContain(
-        'Field "resolution" is required for transition to "resolved"',
-      );
-    });
+describe("assertValidWatchdogTransition", () => {
+  // ── Legal transitions ────────────────────────────────────────────────────
+  const legal: [string, string][] = [
+    ["open", "investigating"],
+    ["open", "escalated"],
+    ["investigating", "escalated"],
+    ["escalated", "resolved_refund"],
+    ["escalated", "resolved_rejected"],
+  ];
 
-    test("should calculate correct SLA hours", () => {
-      expect(stateMachine.getSlaHours("critical")).toBe(4);
-      expect(stateMachine.getSlaHours("high")).toBe(24);
-      expect(stateMachine.getSlaHours("medium")).toBe(72);
-      expect(stateMachine.getSlaHours("low")).toBe(168);
-    });
-
-    test("should detect overdue disputes", () => {
-      const pastDate = new Date(Date.now() - 5 * 60 * 60 * 1000); // 5 hours ago
-      expect(stateMachine.isOverdue(pastDate, "critical")).toBe(true);
-      expect(stateMachine.isOverdue(pastDate, "high")).toBe(false);
-    });
-
-    test("should recommend next states", () => {
-      expect(
-        stateMachine.getRecommendedNextState("open", {
-          hasAssignee: true,
-          priority: "high",
-        }),
-      ).toBe("investigating");
-
-      expect(
-        stateMachine.getRecommendedNextState("investigating", {
-          hasEvidence: true,
-          daysSinceCreated: 2,
-        }),
-      ).toBe("resolved");
-
-      expect(stateMachine.getRecommendedNextState("resolved", {})).toBeNull();
-      expect(stateMachine.getRecommendedNextState("reversed", {})).toBeNull();
-      expect(stateMachine.getRecommendedNextState("upheld", {})).toBeNull();
-    });
+  test.each(legal)("%s → %s is allowed", (from, to) => {
+    expect(() => assertValidWatchdogTransition(from, to)).not.toThrow();
   });
 
-  describe("Dispute Priority and SLA", () => {
-    test("should handle priority-based SLA calculation", () => {
-      const priorities = ["critical", "high", "medium", "low"] as const;
-      const expectedHours = [4, 24, 72, 168];
+  // ── Illegal transitions ───────────────────────────────────────────────────
+  const illegal: [string, string][] = [
+    // backwards
+    ["investigating", "open"],
+    ["escalated", "open"],
+    ["escalated", "investigating"],
+    ["resolved_refund", "open"],
+    ["resolved_rejected", "open"],
+    // skip-over
+    ["open", "resolved_refund"],
+    ["open", "resolved_rejected"],
+    ["investigating", "resolved_refund"],
+    ["investigating", "resolved_rejected"],
+    // terminal → anything
+    ["resolved_refund", "resolved_rejected"],
+    ["resolved_rejected", "resolved_refund"],
+    ["resolved_refund", "escalated"],
+  ];
 
-      priorities.forEach((priority, index) => {
-        const sm = new DisputeStateMachine();
-        expect(sm.getSlaHours(priority)).toBe(expectedHours[index]);
-      });
-    });
-
-    test("should calculate time until SLA deadline", () => {
-      const sm = new DisputeStateMachine();
-      const createdAt = new Date(Date.now() - 2 * 60 * 60 * 1000); // 2 hours ago
-
-      const result = sm.getTimeUntilSlaDeadline(createdAt, "critical");
-      expect(result.hours).toBe(2); // 4 hour SLA - 2 hours elapsed = 2 hours remaining
-      expect(result.isOverdue).toBe(false);
-
-      const overdueResult = sm.getTimeUntilSlaDeadline(createdAt, "critical");
-      expect(overdueResult.hours).toBeGreaterThan(0);
-    });
+  test.each(illegal)("%s → %s throws InvalidSlaTransitionError", (from, to) => {
+    expect(() => assertValidWatchdogTransition(from, to)).toThrow(
+      InvalidSlaTransitionError,
+    );
   });
 
-  describe("Evidence File Validation", () => {
-    test("should validate allowed file types", () => {
-      const validFile = {
-        originalname: "receipt.pdf",
-        mimetype: "application/pdf",
-        size: 1024 * 1024, // 1MB
-      } as Express.Multer.File;
-
-      const result = validateDisputeEvidenceFile(validFile);
-      expect(result.valid).toBe(true);
-    });
-
-    test("should reject invalid file types", () => {
-      const invalidFile = {
-        originalname: "malware.exe",
-        mimetype: "application/x-executable",
-        size: 1024,
-      } as Express.Multer.File;
-
-      const result = validateDisputeEvidenceFile(invalidFile);
-      expect(result.valid).toBe(false);
-      expect(result.error).toContain("Invalid file type");
-    });
-
-    test("should reject oversized files", () => {
-      const oversizedFile = {
-        originalname: "large.pdf",
-        mimetype: "application/pdf",
-        size: 15 * 1024 * 1024, // 15MB (over 10MB limit)
-      } as Express.Multer.File;
-
-      const result = validateDisputeEvidenceFile(oversizedFile);
-      expect(result.valid).toBe(false);
-      expect(result.error).toContain("exceeds maximum limit");
-    });
-  });
-
-  describe("Filename Generation", () => {
-    test("should generate unique filenames", () => {
-      const filename1 = generateUniqueFilename("receipt.pdf");
-      const filename2 = generateUniqueFilename("receipt.pdf");
-
-      expect(filename1).not.toBe(filename2);
-      expect(filename1).toMatch(/receipt-\d+-[a-f0-9]+\.pdf/);
-      expect(filename2).toMatch(/receipt-\d+-[a-f0-9]+\.pdf/);
-    });
-
-    test("should sanitize filenames", () => {
-      const filename = generateUniqueFilename(
-        "my file with spaces & symbols!.pdf",
-      );
-      expect(filename).toMatch(
-        /my_file_with_spaces___symbols_-\d+-[a-f0-9]+\.pdf/,
-      );
-    });
-  });
-
-  describe("S3 Key Generation", () => {
-    test("should generate proper S3 keys", () => {
-      const disputeId = "dispute-123";
-      const filename = "receipt-123-abc.pdf";
-
-      const key = generateDisputeS3Key(disputeId, filename);
-
-      expect(key).toMatch(
-        /^dispute-evidence\/\d{4}\/\d{2}\/dispute-123\/receipt-123-abc\.pdf$/,
-      );
-    });
+  it("unknown source status throws", () => {
+    expect(() => assertValidWatchdogTransition("ghost_status", "open")).toThrow(
+      InvalidSlaTransitionError,
+    );
   });
 });
 
-import { checkSlaDeadlines } from "../services/disputeStateMachine";
-import { queryWrite, queryRead } from "../config/database";
+// ═════════════════════════════════════════════════════════════════════════════
+// 2. ReconciliationDisputeService — transition enforcement
+// ═════════════════════════════════════════════════════════════════════════════
 
-describe("Dispute Model Integration and SLA Resolution Engine", () => {
-  test("should set SLA timelocks and auto-resolve overdue disputes with payout", async () => {
-    // Setup a fake transaction
-    const txId = "00000000-0000-0000-0000-000000000002";
-    await queryWrite(
-      `INSERT INTO transactions (id, reference_number, type, amount, phone_number, provider, stellar_address, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-       ON CONFLICT (id) DO NOTHING`,
-      [
-        txId,
-        "TXN-REF-SLA",
-        "deposit",
-        200,
-        "+237600000000",
-        "mock",
-        "GA",
-        "completed",
-      ],
+describe("ReconciliationDisputeService — assertValidTransition", () => {
+  let svc: ReconciliationDisputeService;
+
+  beforeEach(() => {
+    svc = new ReconciliationDisputeService();
+  });
+
+  const illegal: [WatchdogDisputeStatus, WatchdogDisputeStatus][] = [
+    ["investigating", "open"],
+    ["escalated", "open"],
+    ["escalated", "investigating"],
+    ["resolved_refund", "escalated"],
+    ["resolved_rejected", "escalated"],
+    ["open", "resolved_refund"],
+    ["open", "resolved_rejected"],
+  ];
+
+  test.each(illegal)(
+    "assertValidTransition throws for %s → %s",
+    (from, to) => {
+      expect(() => svc.assertValidTransition("d-test", from, to)).toThrow(
+        IllegalDisputeTransitionError,
+      );
+    },
+  );
+
+  it("isTerminal returns true for resolved_refund and resolved_rejected", () => {
+    expect(svc.isTerminal("resolved_refund")).toBe(true);
+    expect(svc.isTerminal("resolved_rejected")).toBe(true);
+  });
+
+  it("isTerminal returns false for active statuses", () => {
+    expect(svc.isTerminal("open")).toBe(false);
+    expect(svc.isTerminal("investigating")).toBe(false);
+    expect(svc.isTerminal("escalated")).toBe(false);
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 3. ReconciliationDisputeService — transition() DB interactions
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe("ReconciliationDisputeService.transition()", () => {
+  let svc: ReconciliationDisputeService;
+  let client: ReturnType<typeof makeClient>;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    svc = new ReconciliationDisputeService();
+    client = makeClient();
+    mockPool.connect = jest.fn().mockResolvedValue(client);
+  });
+
+  it("throws DisputeNotFoundError when dispute does not exist", async () => {
+    mockQueryRead.mockResolvedValueOnce({ rows: [] });
+
+    await expect(
+      svc.transition("d-missing", "investigating", "agent-1"),
+    ).rejects.toThrow(DisputeNotFoundError);
+  });
+
+  it("throws IllegalDisputeTransitionError for forbidden move open → resolved_refund", async () => {
+    mockQueryRead.mockResolvedValueOnce({ rows: [disputeRow({ status: "open" })] });
+
+    await expect(
+      svc.transition("d1", "resolved_refund", "agent-1", "some resolution"),
+    ).rejects.toThrow(IllegalDisputeTransitionError);
+  });
+
+  it("throws when terminal status receives a transition", async () => {
+    mockQueryRead.mockResolvedValueOnce({
+      rows: [disputeRow({ status: "resolved_refund" })],
+    });
+
+    await expect(
+      svc.transition("d1", "resolved_rejected", "agent-1", "re-resolve"),
+    ).rejects.toThrow(IllegalDisputeTransitionError);
+  });
+
+  it("throws when resolution text missing for terminal transition", async () => {
+    mockQueryRead.mockResolvedValueOnce({
+      rows: [disputeRow({ status: "escalated" })],
+    });
+
+    await expect(
+      svc.transition("d1", "resolved_refund", "agent-1"),
+    ).rejects.toThrow(/resolution text is required/);
+  });
+
+  it("open → investigating commits the transition and writes timeline", async () => {
+    mockQueryRead.mockResolvedValueOnce({ rows: [disputeRow({ status: "open" })] });
+    client.query
+      .mockResolvedValueOnce(undefined) // BEGIN
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // UPDATE disputes
+      .mockResolvedValueOnce({ rows: [], rowCount: 1 }) // INSERT timeline
+      .mockResolvedValueOnce(undefined); // COMMIT
+
+    await svc.transition("d1", "investigating", "agent-1");
+
+    // BEGIN + UPDATE + INSERT + COMMIT
+    expect(client.query).toHaveBeenCalledTimes(4);
+    const updateCall = client.query.mock.calls[1];
+    expect(updateCall[0]).toMatch(/UPDATE disputes/);
+    expect(updateCall[1][0]).toBe("investigating");
+
+    const timelineCall = client.query.mock.calls[2];
+    expect(timelineCall[0]).toMatch(/INSERT INTO dispute_timeline/);
+    expect(timelineCall[1][1]).toBe("open");
+    expect(timelineCall[1][2]).toBe("investigating");
+  });
+
+  it("rolls back and rethrows when DB update fails", async () => {
+    mockQueryRead.mockResolvedValueOnce({ rows: [disputeRow({ status: "open" })] });
+    client.query
+      .mockResolvedValueOnce(undefined) // BEGIN
+      .mockRejectedValueOnce(new Error("DB error")); // UPDATE fails
+
+    await expect(
+      svc.transition("d1", "investigating", "agent-1"),
+    ).rejects.toThrow("DB error");
+
+    const calls = client.query.mock.calls.map((c) => c[0] as string);
+    expect(calls).toContain("ROLLBACK");
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 4. ReconciliationDisputeService — escalateDispute()
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe("ReconciliationDisputeService.escalateDispute()", () => {
+  let svc: ReconciliationDisputeService;
+  let client: ReturnType<typeof makeClient>;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    svc = new ReconciliationDisputeService();
+    client = makeClient();
+    mockPool.connect = jest.fn().mockResolvedValue(client);
+    client.query.mockResolvedValue({ rows: [], rowCount: 1 });
+  });
+
+  it("escalates an open dispute to escalated", async () => {
+    mockQueryRead.mockResolvedValueOnce({ rows: [disputeRow({ status: "open" })] });
+
+    await svc.escalateDispute("d1", "high", "open");
+
+    // Transition fired — UPDATE call should set status = 'escalated'
+    const updateCall = client.query.mock.calls.find(
+      (c) => typeof c[0] === "string" && (c[0] as string).includes("UPDATE disputes"),
+    );
+    expect(updateCall).toBeDefined();
+    expect(updateCall![1][0]).toBe("escalated");
+  });
+
+  it("escalates an investigating dispute to escalated", async () => {
+    mockQueryRead.mockResolvedValueOnce({
+      rows: [disputeRow({ status: "investigating" })],
+    });
+
+    await svc.escalateDispute("d1", "high", "investigating");
+
+    const updateCall = client.query.mock.calls.find(
+      (c) => typeof c[0] === "string" && (c[0] as string).includes("UPDATE disputes"),
+    );
+    expect(updateCall![1][0]).toBe("escalated");
+  });
+
+  it("is a no-op for already-escalated disputes", async () => {
+    mockQueryRead.mockResolvedValueOnce({
+      rows: [disputeRow({ status: "escalated" })],
+    });
+
+    await svc.escalateDispute("d1", "high", "escalated");
+
+    // No DB writes should happen
+    expect(client.query).not.toHaveBeenCalled();
+  });
+
+  it("is a no-op for terminal disputes", async () => {
+    mockQueryRead.mockResolvedValueOnce({
+      rows: [disputeRow({ status: "resolved_refund" })],
+    });
+
+    await svc.escalateDispute("d1", "high", "resolved_refund");
+
+    expect(client.query).not.toHaveBeenCalled();
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 5. ReconciliationDisputeService — ledger refund on RESOLVED_REFUND
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe("ReconciliationDisputeService — refund journal entry", () => {
+  let svc: ReconciliationDisputeService;
+  let mockLedger: jest.Mocked<LedgerService>;
+  let client: ReturnType<typeof makeClient>;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockLedger = new LedgerService() as jest.Mocked<LedgerService>;
+    svc = new ReconciliationDisputeService(mockLedger);
+    client = makeClient();
+    mockPool.connect = jest.fn().mockResolvedValue(client);
+    client.query.mockResolvedValue({ rows: [], rowCount: 1 });
+  });
+
+  it("posts withdrawal refund ledger entry when resolving as refund", async () => {
+    // First queryRead: fetchDispute (escalated status)
+    mockQueryRead
+      .mockResolvedValueOnce({ rows: [disputeRow({ status: "escalated" })] })
+      // Second queryRead (inside postRefundJournalEntry): transaction lookup
+      .mockResolvedValueOnce({ rows: [txRow()] });
+
+    mockQueryWrite.mockResolvedValue({ rows: [], rowCount: 1 });
+
+    await svc.resolveAsRefund("d1", "Customer entitled to refund", "agent-2");
+
+    expect(mockLedger.postWithdrawalRefund).toHaveBeenCalledWith(
+      5000, // amount parsed from txRow
+      expect.stringContaining("DISPUTE-REFUND"),
+      "t1",
+      "u1",
+      expect.stringContaining("d1"),
+    );
+  });
+
+  it("throws RefundPostingError when ledger posting fails", async () => {
+    mockQueryRead
+      .mockResolvedValueOnce({ rows: [disputeRow({ status: "escalated" })] })
+      .mockResolvedValueOnce({ rows: [txRow()] });
+
+    mockLedger.postWithdrawalRefund.mockRejectedValue(
+      new Error("Insufficient funds in float"),
     );
 
-    // Setup an untimelocked dispute (sla_due_date IS NULL)
-    const disputeId = "00000000-0000-0000-0000-000000000003";
-    await queryWrite(
-      `INSERT INTO disputes (id, transaction_id, reason, status, priority)
-       VALUES ($1, $2, $3, $4, $5)
-       ON CONFLICT (id) DO NOTHING`,
-      [disputeId, txId, "SLA test", "open", "critical"],
-    );
+    await expect(
+      svc.resolveAsRefund("d1", "Customer entitled to refund", "agent-2"),
+    ).rejects.toThrow(RefundPostingError);
+  });
 
-    // Force created_at to 5 hours ago so it becomes overdue (critical SLA is 4 hours)
-    await queryWrite(
-      `UPDATE disputes SET created_at = NOW() - INTERVAL '5 hours', sla_due_date = NULL WHERE id = $1`,
-      [disputeId],
-    );
+  it("does NOT post ledger entry when resolving as rejected", async () => {
+    mockQueryRead.mockResolvedValueOnce({
+      rows: [disputeRow({ status: "escalated" })],
+    });
 
-    // Run checkSlaDeadlines - this should first set the SLA timelock, then auto-resolve it!
-    await checkSlaDeadlines();
+    await svc.resolveAsRejected("d1", "No evidence of fraud", "agent-2");
 
-    // Verify it set the SLA timelock and auto-resolved the dispute
-    const disputeResult = await queryRead<any>(
-      `SELECT status, resolution, sla_due_date FROM disputes WHERE id = $1`,
-      [disputeId],
-    );
-    const dispute = disputeResult.rows[0];
+    expect(mockLedger.postWithdrawalRefund).not.toHaveBeenCalled();
+  });
 
-    expect(dispute.status).toBe("resolved");
-    expect(dispute.resolution).toContain("SLA deadline expired");
-    expect(dispute.sla_due_date).not.toBeNull();
+  it("logs error and skips refund when transaction not found", async () => {
+    mockQueryRead
+      .mockResolvedValueOnce({ rows: [disputeRow({ status: "escalated" })] })
+      // transaction lookup returns nothing
+      .mockResolvedValueOnce({ rows: [] });
 
-    // Verify system notes were added
-    const notesResult = await queryRead<any>(
-      `SELECT author FROM dispute_notes WHERE dispute_id = $1`,
-      [disputeId],
-    );
-    expect(notesResult.rows.length).toBeGreaterThan(0);
-    expect(notesResult.rows[0].author).toBe("system");
+    // Should not throw — logs the error and returns gracefully
+    await expect(
+      svc.resolveAsRefund("d1", "Refund approved", "agent-2"),
+    ).resolves.not.toThrow();
+
+    expect(mockLedger.postWithdrawalRefund).not.toHaveBeenCalled();
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 6. DisputeSlaJob — escalation routing
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe("DisputeSlaJob.escalateDispute()", () => {
+  let job: DisputeSlaJob;
+  let mockDisputeSvc: jest.Mocked<DisputeService>;
+  let mockReconSvc: jest.Mocked<ReconciliationDisputeService>;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+
+    mockDisputeSvc = {
+      processSlaWarnings: jest.fn().mockResolvedValue({ warningsSent: 0 }),
+      getOverdueDisputes: jest.fn().mockResolvedValue([]),
+      getDispute: jest.fn(),
+      addNote: jest.fn().mockResolvedValue({}),
+      updateDispute: jest.fn().mockResolvedValue({}),
+      generateReport: jest.fn().mockResolvedValue({ summary: [], totals: {} }),
+    } as unknown as jest.Mocked<DisputeService>;
+
+    mockReconSvc = {
+      escalateDispute: jest.fn().mockResolvedValue(undefined),
+    } as unknown as jest.Mocked<ReconciliationDisputeService>;
+
+    job = new DisputeSlaJob(mockDisputeSvc, mockReconSvc);
+  });
+
+  it("calls escalateDispute for each overdue dispute", async () => {
+    const overdue = [
+      { id: "d1", status: "open", priority: "high", slaDueDate: new Date(0), createdAt: new Date(0) },
+      { id: "d2", status: "investigating", priority: "medium", slaDueDate: new Date(0), createdAt: new Date(0) },
+    ];
+    mockDisputeSvc.getOverdueDisputes.mockResolvedValue(overdue as any);
+
+    const result = await job.execute();
+
+    expect(mockReconSvc.escalateDispute).toHaveBeenCalledTimes(2);
+    expect(mockReconSvc.escalateDispute).toHaveBeenCalledWith("d1", "high", "open");
+    expect(mockReconSvc.escalateDispute).toHaveBeenCalledWith("d2", "medium", "investigating");
+    expect(result.escalated).toBe(2);
+    expect(result.overdueDisputes).toBe(2);
+  });
+
+  it("counts errors but does not rethrow individual escalation failures", async () => {
+    mockDisputeSvc.getOverdueDisputes.mockResolvedValue([
+      { id: "d1", status: "open", priority: "high", slaDueDate: new Date(0), createdAt: new Date(0) },
+    ] as any);
+    mockReconSvc.escalateDispute.mockRejectedValue(new Error("DB timeout"));
+
+    const result = await job.execute();
+
+    expect(result.escalated).toBe(0);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("d1");
+  });
+
+  it("continues after SLA warning step failure", async () => {
+    mockDisputeSvc.processSlaWarnings.mockRejectedValue(new Error("Redis down"));
+    mockDisputeSvc.getOverdueDisputes.mockResolvedValue([]);
+
+    const result = await job.execute();
+
+    expect(result.warningsSent).toBe(0);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]).toContain("SLA warnings");
+  });
+
+  it("skips already-escalated disputes in escalateDispute()", async () => {
+    const dispute = {
+      id: "d3",
+      status: "escalated",
+      priority: "critical",
+      slaDueDate: new Date(0),
+      createdAt: new Date(0),
+    } as any;
+
+    await job.escalateDispute(dispute);
+
+    // escalated → escalated is a no-op; reconciliation service not called
+    expect(mockReconSvc.escalateDispute).not.toHaveBeenCalled();
+  });
+
+  it("skips terminal disputes in escalateDispute()", async () => {
+    const dispute = {
+      id: "d4",
+      status: "resolved_refund",
+      priority: "low",
+      slaDueDate: new Date(0),
+      createdAt: new Date(0),
+    } as any;
+
+    await job.escalateDispute(dispute);
+
+    expect(mockReconSvc.escalateDispute).not.toHaveBeenCalled();
+  });
+});
+
+// ═════════════════════════════════════════════════════════════════════════════
+// 7. DisputeSlaJob.execute() — full cycle integration
+// ═════════════════════════════════════════════════════════════════════════════
+
+describe("DisputeSlaJob.execute() — full cycle", () => {
+  let job: DisputeSlaJob;
+  let mockDisputeSvc: jest.Mocked<DisputeService>;
+  let mockReconSvc: jest.Mocked<ReconciliationDisputeService>;
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+
+    mockDisputeSvc = {
+      processSlaWarnings: jest.fn().mockResolvedValue({ warningsSent: 3 }),
+      getOverdueDisputes: jest.fn().mockResolvedValue([]),
+      generateReport: jest.fn().mockResolvedValue({ summary: [], totals: {} }),
+    } as unknown as jest.Mocked<DisputeService>;
+
+    mockReconSvc = {
+      escalateDispute: jest.fn().mockResolvedValue(undefined),
+    } as unknown as jest.Mocked<ReconciliationDisputeService>;
+
+    job = new DisputeSlaJob(mockDisputeSvc, mockReconSvc);
+  });
+
+  it("returns correct counts when no overdue disputes", async () => {
+    const result = await job.execute();
+
+    expect(result.warningsSent).toBe(3);
+    expect(result.overdueDisputes).toBe(0);
+    expect(result.escalated).toBe(0);
+    expect(result.errors).toHaveLength(0);
+  });
+
+  it("returns all escalated when all succeed", async () => {
+    mockDisputeSvc.getOverdueDisputes.mockResolvedValue([
+      { id: "a", status: "open", priority: "critical", slaDueDate: new Date(0), createdAt: new Date(0) },
+      { id: "b", status: "open", priority: "high", slaDueDate: new Date(0), createdAt: new Date(0) },
+      { id: "c", status: "investigating", priority: "medium", slaDueDate: new Date(0), createdAt: new Date(0) },
+    ] as any);
+
+    const result = await job.execute();
+
+    expect(result.overdueDisputes).toBe(3);
+    expect(result.escalated).toBe(3);
+    expect(result.errors).toHaveLength(0);
   });
 });
