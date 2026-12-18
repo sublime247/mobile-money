@@ -69,13 +69,21 @@ export function resetGeoReader(): void {
 }
 
 function getSanctionedCountries(): Set<string> {
-  const configured = parseCsv(process.env.GEO_SANCTIONED_COUNTRIES);
+  const configured = parseCsv(
+    process.env.BLOCKED_COUNTRIES || process.env.GEO_SANCTIONED_COUNTRIES,
+  );
 
   if (configured.size > 0) {
     return configured;
   }
 
   return new Set(["CU", "IR", "KP", "RU", "SY"]);
+}
+
+/** Return whether an ISO country code is embargoed without exposing PII. */
+export function isEmbargoedCountry(countryCode: string | undefined): boolean {
+  if (!countryCode) return false;
+  return getSanctionedCountries().has(countryCode.trim().toUpperCase());
 }
 
 export async function evaluateGeoLoginAccess(
@@ -102,7 +110,7 @@ export async function evaluateGeoLoginAccess(
     return { allowed: true };
   }
 
-  if (getSanctionedCountries().has(countryCode)) {
+  if (isEmbargoedCountry(countryCode)) {
     return {
       allowed: false,
       reason: `Logins are restricted for region ${countryCode}`,
