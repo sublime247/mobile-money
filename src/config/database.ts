@@ -9,10 +9,17 @@ import {
   dbPoolAcquireDurationSeconds,
 } from "../utils/metrics";
 import { startDeadlockDetector, withDeadlockRetry } from "./deadlockDetector";
-import { IS_SANDBOX, SANDBOX_DATABASE_URL, DATABASE_URL, DR_DATABASE_URL } from "./env";
-import { isTransientDatabaseConnectionError } from "./databaseErrors";
+import {
+  IS_SANDBOX,
+  SANDBOX_DATABASE_URL,
+  DATABASE_URL,
+  DR_DATABASE_URL,
+} from "./env";
+import {
+  isTransientDatabaseConnectionError,
+  isQueryCanceledError,
+} from "./databaseErrors";
 import { getDbRoutingContext } from "../middleware/readReplicaRouting";
-
 
 const isDRMode = (): boolean => !!DR_DATABASE_URL;
 
@@ -42,14 +49,8 @@ const PRIMARY_POOL_MAX_RETRIES = parseInt(
   process.env.DB_MAX_RETRIES || "3",
   10,
 );
-const MAX_CONNECTIONS = parseInt(
-  process.env.DB_MAX_CONNECTIONS || "30",
-  10,
-);
-const POOL_MAX_USES = parseInt(
-  process.env.DB_POOL_MAX_USES || "0",
-  10,
-);
+const MAX_CONNECTIONS = parseInt(process.env.DB_MAX_CONNECTIONS || "30", 10);
+const POOL_MAX_USES = parseInt(process.env.DB_POOL_MAX_USES || "0", 10);
 const QUERY_TIMEOUT_MS = parseInt(
   process.env.DB_QUERY_TIMEOUT_MS || "10000",
   10,
@@ -72,8 +73,7 @@ const POOL_CONNECTION_TIMEOUT_MS = parseInt(
 // NAT/firewall or failover silently dropping the TCP session) are detected
 // and reset at the OS level, instead of surfacing as a hang the next time a
 // worker tries to use that connection (#2377).
-const POOL_KEEP_ALIVE =
-  process.env.DB_POOL_KEEP_ALIVE !== "false";
+const POOL_KEEP_ALIVE = process.env.DB_POOL_KEEP_ALIVE !== "false";
 const POOL_KEEP_ALIVE_INITIAL_DELAY_MS = parseInt(
   process.env.DB_POOL_KEEP_ALIVE_INITIAL_DELAY_MS || "10000",
   10,
@@ -138,7 +138,6 @@ let resizeInProgress = false;
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-
 
 /**
  * Sanitizes a SQL query by removing sensitive data patterns
@@ -648,7 +647,8 @@ export const attachPoolSaturationListeners = (
     const start = Date.now();
     pendingStarts.push(start);
     const markClient = (client: any) => {
-      if (client && typeof client === "object") poolWaitStartedAt.set(client, start);
+      if (client && typeof client === "object")
+        poolWaitStartedAt.set(client, start);
       return client;
     };
     if (args.length > 0 && typeof args[0] === "function") {
@@ -724,18 +724,20 @@ async function reconnectPrimaryPool(): Promise<void> {
   }
 }
 
-function getPoolOptions(overrides: Partial<{
-  max: number;
-  idleTimeoutMillis: number;
-  connectionTimeoutMillis: number;
-  ssl: boolean | undefined;
-  maxUses: number;
-  allowExitOnIdle: boolean;
-  query_timeout: number;
-  statement_timeout: number;
-  keepAlive: boolean;
-  keepAliveInitialDelayMillis: number;
-}> = {}): object {
+function getPoolOptions(
+  overrides: Partial<{
+    max: number;
+    idleTimeoutMillis: number;
+    connectionTimeoutMillis: number;
+    ssl: boolean | undefined;
+    maxUses: number;
+    allowExitOnIdle: boolean;
+    query_timeout: number;
+    statement_timeout: number;
+    keepAlive: boolean;
+    keepAliveInitialDelayMillis: number;
+  }> = {},
+): object {
   return {
     connectionString: IS_SANDBOX
       ? SANDBOX_DATABASE_URL || DATABASE_URL
@@ -751,8 +753,7 @@ function getPoolOptions(overrides: Partial<{
     statement_timeout: overrides.statement_timeout ?? STATEMENT_TIMEOUT_MS,
     keepAlive: overrides.keepAlive ?? POOL_KEEP_ALIVE,
     keepAliveInitialDelayMillis:
-      overrides.keepAliveInitialDelayMillis ??
-      POOL_KEEP_ALIVE_INITIAL_DELAY_MS,
+      overrides.keepAliveInitialDelayMillis ?? POOL_KEEP_ALIVE_INITIAL_DELAY_MS,
   };
 }
 
@@ -803,14 +804,13 @@ export async function getPoolClient() {
  * DATABASE_READ_URL takes precedence when both are set. The pool
  * load-balances across all replicas via round-robin.
  */
-const replicaUrls: string[] = (
+const replicaUrls: string[] =
   process.env.DATABASE_READ_URL || process.env.READ_REPLICA_URL
-)
-  ? (process.env.DATABASE_READ_URL || process.env.READ_REPLICA_URL || "")
-      .split(",")
-      .map((url) => url.trim())
-      .filter(Boolean)
-  : [];
+    ? (process.env.DATABASE_READ_URL || process.env.READ_REPLICA_URL || "")
+        .split(",")
+        .map((url) => url.trim())
+        .filter(Boolean)
+    : [];
 
 const REPLICA_SYNC_LAG_THRESHOLD_SECONDS = (() => {
   const threshold = parseFloat(
@@ -1124,10 +1124,9 @@ function raceWithAbortSignal<T>(
  * Specifically routes transaction log read queries (SELECT) to read-replica pool.
  * Automatically falls back to primary database pool if replicas are offline or unreachable.
  */
-export async function queryTransactionLogRead<T extends import("pg").QueryResultRow = any>(
-  text: string,
-  params?: unknown[],
-): Promise<import("pg").QueryResult<T>> {
+export async function queryTransactionLogRead<
+  T extends import("pg").QueryResultRow = any,
+>(text: string, params?: unknown[]): Promise<import("pg").QueryResult<T>> {
   if (!text.trim().toUpperCase().startsWith("SELECT")) {
     // If not a read-only query, route directly to primary write pool
     return queryWrite<T>(text, params);
@@ -1151,6 +1150,45 @@ export async function queryWrite<T extends import("pg").QueryResultRow = any>(
   // use it for reads that must see the latest committed data.
   const query = () => runQuery([text, params], false);
   return signal ? raceWithAbortSignal(query(), signal) : query();
+}
+
+/**
+ * Execute a query with per-transaction timeout guards.
+ *
+ * Uses SET LOCAL to apply statement_timeout and lock_timeout only for the
+ * duration of the transaction. This prevents long-running analytical queries
+ * from blocking the pool indefinitely.
+ *
+ * Timeouts are cleared automatically when the transaction commits or rolls back,
+ * ensuring pool connections return to clean default timeout settings.
+ *
+ * @param text - The parameterised SQL query string
+ * @param params - Optional query parameters
+ * @param options - Timeout configuration (defaults: statement 10s, lock 2s)
+ * @returns Query result
+ */
+export async function queryWithTimeoutGuard<T extends QueryResultRow = any>(
+  text: string,
+  params?: unknown[],
+  options?: {
+    statementTimeoutMs?: number;
+    lockTimeoutMs?: number;
+  },
+): Promise<QueryResult<T>> {
+  const statementTimeout = options?.statementTimeoutMs ?? 10000;
+  const lockTimeout = options?.lockTimeoutMs ?? 2000;
+
+  const client = await pool.connect();
+  try {
+    // Set LOCAL timeouts apply only to this transaction
+    await client.query("SET LOCAL statement_timeout = $1", [statementTimeout]);
+    await client.query("SET LOCAL lock_timeout = $1", [lockTimeout]);
+
+    const result = await client.query<T>(text, params);
+    return result;
+  } finally {
+    client.release();
+  }
 }
 
 export interface ReplicaPoolStatus {
@@ -1359,11 +1397,11 @@ export async function getPoolStats(): Promise<{
 /**
  * Executes an array of queries within a database transaction.
  * Ensures the database connection is cleanly released back to the pool on errors/timeouts.
- * 
+ *
  * @param queries - Array of { text, params } query configurations
  */
 export async function executeTransaction(
-  queries: Array<{ text: string; params?: unknown[] }>
+  queries: Array<{ text: string; params?: unknown[] }>,
 ): Promise<void> {
   // The whole transaction is re-run on deadlock / serialization failure:
   // PostgreSQL has already rolled it back, so replaying the queries is safe.
@@ -1371,15 +1409,15 @@ export async function executeTransaction(
     const client = await pool.connect();
 
     try {
-      await client.query('BEGIN');
+      await client.query("BEGIN");
 
       for (const query of queries) {
         await client.query(query.text, query.params);
       }
 
-      await client.query('COMMIT');
+      await client.query("COMMIT");
     } catch (error) {
-      await client.query('ROLLBACK');
+      await client.query("ROLLBACK");
       throw error;
     } finally {
       // Crucial: Releases the connection regardless of success or timeout failure

@@ -61,6 +61,7 @@ export const ERROR_CODES = {
   SERVICE_UNAVAILABLE: "SERVICE_UNAVAILABLE",
   DATABASE_ERROR: "DATABASE_ERROR",
   GATEWAY_TIMEOUT: "GATEWAY_TIMEOUT",
+  QUERY_TIMEOUT: "QUERY_TIMEOUT",
 };
 
 /**
@@ -153,8 +154,8 @@ export const getHttpStatus = (code: string): number => {
   }
   if (
     code === ERROR_CODES.GATEWAY_TIMEOUT ||
+    code === ERROR_CODES.QUERY_TIMEOUT ||
     code === "57014" ||
-    code === "QUERY_TIMEOUT" ||
     code === "STATEMENT_TIMEOUT"
   ) {
     return 504;
