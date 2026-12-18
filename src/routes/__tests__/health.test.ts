@@ -3,9 +3,11 @@ import request from "supertest";
 import { pool } from "../../config/database";
 import { redisClient } from "../../config/redis";
 import healthRouter from "../health";
+import { hasCurrentMonthPartition } from "../../jobs/partitionManager";
 
 const mockGetReplicaPoolStatus = jest.fn();
 const mockCheckReplicaHealth = jest.fn();
+const mockHasCurrentMonthPartition = jest.mocked(hasCurrentMonthPartition);
 
 jest.mock("../../config/database", () => ({
   pool: { query: jest.fn() },
@@ -17,6 +19,9 @@ jest.mock("../../config/redis", () => ({
   redisClient: { isOpen: true, ping: jest.fn() },
 }));
 jest.mock("../../services/mobilemoney/providers/healthCheck", () => ({}));
+jest.mock("../../jobs/partitionManager", () => ({
+  hasCurrentMonthPartition: jest.fn(),
+}));
 
 const mockRoot = jest.fn();
 jest.mock("@stellar/stellar-sdk", () => ({
@@ -182,5 +187,52 @@ describe("GET /health/database (#2484)", () => {
     expect(mockCheckReplicaHealth).toHaveBeenCalledTimes(1);
     expect(mockGetReplicaPoolStatus).not.toHaveBeenCalled();
     expect(response.body.replicas[0].lagMs).toBe(500);
+  });
+});
+
+// #2659 - audit partition health check
+describe("GET /health/audit-partition (#2659)", () => {
+  it("returns healthy when current month partition exists", async () => {
+    mockHasCurrentMonthPartition.mockResolvedValue(true);
+
+    const response = await request(app)
+      .get("/health/audit-partition")
+      .expect(200);
+
+    expect(response.body).toMatchObject({
+      status: "healthy",
+      message: "Current month audit_logs partition exists",
+    });
+    expect(mockHasCurrentMonthPartition).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns 503 degraded when current month partition is missing", async () => {
+    mockHasCurrentMonthPartition.mockResolvedValue(false);
+
+    const response = await request(app)
+      .get("/health/audit-partition")
+      .expect(503);
+
+    expect(response.body).toMatchObject({
+      status: "degraded",
+      issue: "current_month_partition_missing",
+      message: expect.stringContaining("partition for"),
+    });
+    expect(response.body.currentMonth).toBeDefined();
+  });
+
+  it("returns 503 error when health check fails", async () => {
+    mockHasCurrentMonthPartition.mockRejectedValue(
+      new Error("connection failed"),
+    );
+
+    const response = await request(app)
+      .get("/health/audit-partition")
+      .expect(503);
+
+    expect(response.body).toMatchObject({
+      status: "error",
+      error: "connection failed",
+    });
   });
 });

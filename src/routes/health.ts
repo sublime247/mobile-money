@@ -9,6 +9,7 @@ import {
 import { redisClient } from "../config/redis";
 import { getReplicationLagReport } from "../services/databaseHealth";
 import { checkMobileMoneyHealth } from "../services/mobilemoney/providers/healthCheck";
+import { HealthController } from "../controllers/healthController";
 
 const router = Router();
 
@@ -156,9 +157,12 @@ async function readinessProbe(
   }
 }
 
-router.get(["/health/liveness", "/health/live"], (_req: Request, res: Response) => {
-  res.status(200).json({ status: "ok" });
-});
+router.get(
+  ["/health/liveness", "/health/live"],
+  (_req: Request, res: Response) => {
+    res.status(200).json({ status: "ok" });
+  },
+);
 
 /**
  * GET /health/database (#2484)
@@ -175,25 +179,39 @@ router.get("/health/database", async (req: Request, res: Response) => {
   res.status(200).json(report);
 });
 
-router.get(["/health/readiness", "/health/ready"], async (_req: Request, res: Response) => {
-  const [database, redis, horizon] = await Promise.all([
-    readinessProbe(checkDatabase),
-    readinessProbe(checkRedis),
-    readinessProbe(() => checkHorizon(true)),
-  ]);
-  const ready = database.status === "up" && redis.status === "up";
-  // Match deep health's criticality policy and keep accepting queued work
-  // during downstream outages.
-  const components = Object.fromEntries(
-    Object.entries({ database, redis, horizon }).map(([name, component]) => [
-      name,
-      { status: component.status, latencyMs: component.latencyMs },
-    ]),
-  );
-  res
-    .status(ready ? 200 : 503)
-    .json({ status: ready ? "ready" : "unready", components });
+/**
+ * GET /health/audit-partition (#2659)
+ *
+ * Checks if the current month's audit_logs partition exists. Returns HTTP 503
+ * with a degraded status if the partition is missing, alerting operators to
+ * run the partition manager job.
+ */
+router.get("/health/audit-partition", async (req: Request, res: Response) => {
+  await HealthController.getAuditPartitionHealth(req, res);
 });
+
+router.get(
+  ["/health/readiness", "/health/ready"],
+  async (_req: Request, res: Response) => {
+    const [database, redis, horizon] = await Promise.all([
+      readinessProbe(checkDatabase),
+      readinessProbe(checkRedis),
+      readinessProbe(() => checkHorizon(true)),
+    ]);
+    const ready = database.status === "up" && redis.status === "up";
+    // Match deep health's criticality policy and keep accepting queued work
+    // during downstream outages.
+    const components = Object.fromEntries(
+      Object.entries({ database, redis, horizon }).map(([name, component]) => [
+        name,
+        { status: component.status, latencyMs: component.latencyMs },
+      ]),
+    );
+    res
+      .status(ready ? 200 : 503)
+      .json({ status: ready ? "ready" : "unready", components });
+  },
+);
 
 /**
  * GET /health/deep

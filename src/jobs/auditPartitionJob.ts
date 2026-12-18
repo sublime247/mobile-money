@@ -37,6 +37,10 @@ export interface PartitionVerificationResult {
   created: string[];
 }
 
+export interface AuditPartitionJobOptions {
+  dryRun?: boolean;
+}
+
 export interface PruningCheckResult {
   ok: boolean;
   expectedPartition: string;
@@ -49,7 +53,9 @@ export function partitionNameFor(date: Date): string {
 }
 
 export function monthStartUtc(date: Date, offsetMonths = 0): Date {
-  return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + offsetMonths, 1));
+  return new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + offsetMonths, 1),
+  );
 }
 
 /** Partitions that must exist: the current UTC month plus `monthsAhead` more. */
@@ -58,11 +64,17 @@ export function expectedAuditLogPartitions(
   monthsAhead: number = AUDIT_PARTITION_MONTHS_AHEAD,
 ): AuditLogPartitionSpec[] {
   if (!Number.isInteger(monthsAhead) || monthsAhead < 0) {
-    throw new Error(`monthsAhead must be a non-negative integer, got ${monthsAhead}`);
+    throw new Error(
+      `monthsAhead must be a non-negative integer, got ${monthsAhead}`,
+    );
   }
   return Array.from({ length: monthsAhead + 1 }, (_, i) => {
     const from = monthStartUtc(now, i);
-    return { name: partitionNameFor(from), from, to: monthStartUtc(now, i + 1) };
+    return {
+      name: partitionNameFor(from),
+      from,
+      to: monthStartUtc(now, i + 1),
+    };
   });
 }
 
@@ -86,18 +98,21 @@ export async function listAuditLogPartitions(): Promise<string[]> {
 export async function verifyUpcomingPartitions(
   now: Date = new Date(),
   monthsAhead: number = AUDIT_PARTITION_MONTHS_AHEAD,
+  options?: AuditPartitionJobOptions,
 ): Promise<PartitionVerificationResult> {
   const expected = expectedAuditLogPartitions(now, monthsAhead);
   const existing = new Set(await listAuditLogPartitions());
   const missing = expected.filter((spec) => !existing.has(spec.name));
 
   const created: string[] = [];
-  for (const spec of missing) {
-    const result = await pool.query<{ created: boolean }>(
-      "SELECT create_audit_logs_partition($1) AS created",
-      [spec.from.toISOString()],
-    );
-    if (result.rows[0]?.created) created.push(spec.name);
+  if (!options?.dryRun) {
+    for (const spec of missing) {
+      const result = await pool.query<{ created: boolean }>(
+        "SELECT create_audit_logs_partition($1) AS created",
+        [spec.from.toISOString()],
+      );
+      if (result.rows[0]?.created) created.push(spec.name);
+    }
   }
 
   return {
@@ -108,14 +123,19 @@ export async function verifyUpcomingPartitions(
 }
 
 /** Recursively collects every "Relation Name" in an EXPLAIN (FORMAT JSON) plan. */
-export function collectScannedRelations(plan: unknown, into: Set<string> = new Set()): Set<string> {
+export function collectScannedRelations(
+  plan: unknown,
+  into: Set<string> = new Set(),
+): Set<string> {
   if (Array.isArray(plan)) {
     for (const node of plan) collectScannedRelations(node, into);
   } else if (plan && typeof plan === "object") {
     const node = plan as Record<string, unknown>;
-    if (typeof node["Relation Name"] === "string") into.add(node["Relation Name"]);
+    if (typeof node["Relation Name"] === "string")
+      into.add(node["Relation Name"]);
     for (const value of Object.values(node)) {
-      if (value && typeof value === "object") collectScannedRelations(value, into);
+      if (value && typeof value === "object")
+        collectScannedRelations(value, into);
     }
   }
   return into;
@@ -146,19 +166,34 @@ export async function verifyPartitionPruning(
   const scannedPartitions = [...collectScannedRelations(parsed)].sort();
 
   return {
-    ok: scannedPartitions.length === 1 && scannedPartitions[0] === expectedPartition,
+    ok:
+      scannedPartitions.length === 1 &&
+      scannedPartitions[0] === expectedPartition,
     expectedPartition,
     scannedPartitions,
   };
 }
 
-export async function runAuditPartitionJob(now: Date = new Date()): Promise<void> {
+export async function runAuditPartitionJob(
+  now: Date = new Date(),
+  options?: AuditPartitionJobOptions,
+): Promise<void> {
   try {
-    const verification = await verifyUpcomingPartitions(now);
+    const verification = await verifyUpcomingPartitions(
+      now,
+      AUDIT_PARTITION_MONTHS_AHEAD,
+      options,
+    );
     if (verification.created.length > 0) {
-      logger.info(verification, "[AuditPartitionJob] Created missing audit_logs partitions");
+      logger.info(
+        verification,
+        "[AuditPartitionJob] Created missing audit_logs partitions",
+      );
     } else {
-      logger.debug(verification, "[AuditPartitionJob] All upcoming audit_logs partitions present");
+      logger.debug(
+        verification,
+        "[AuditPartitionJob] All upcoming audit_logs partitions present",
+      );
     }
     const stillMissing = verification.missing.filter(
       (name) => !verification.created.includes(name),
@@ -170,19 +205,27 @@ export async function runAuditPartitionJob(now: Date = new Date()): Promise<void
       );
     }
   } catch (error) {
-    logger.error({ error }, "[AuditPartitionJob] Failed to verify audit_logs partitions");
+    logger.error(
+      { error },
+      "[AuditPartitionJob] Failed to verify audit_logs partitions",
+    );
     return;
   }
 
-  try {
-    const pruning = await verifyPartitionPruning(now);
-    if (!pruning.ok) {
-      logger.warn(
-        pruning,
-        "[AuditPartitionJob] Date-range query on audit_logs is not pruned to a single partition",
+  if (!options?.dryRun) {
+    try {
+      const pruning = await verifyPartitionPruning(now);
+      if (!pruning.ok) {
+        logger.warn(
+          pruning,
+          "[AuditPartitionJob] Date-range query on audit_logs is not pruned to a single partition",
+        );
+      }
+    } catch (error) {
+      logger.error(
+        { error },
+        "[AuditPartitionJob] Failed to check audit_logs partition pruning",
       );
     }
-  } catch (error) {
-    logger.error({ error }, "[AuditPartitionJob] Failed to check audit_logs partition pruning");
   }
 }
