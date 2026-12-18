@@ -8,6 +8,7 @@ import {
   FloatReconciliationJobData,
 } from "./floatReconciliationQueue";
 import { childLoggerWithTrace } from "./trace";
+import { consumeValidatedJob } from "./jobValidation";
 
 let floatReconciliationWorker: Worker<FloatReconciliationJobData> | null =
   null;
@@ -20,13 +21,15 @@ export function startFloatReconciliationWorker(): void {
   floatReconciliationWorker = new Worker<FloatReconciliationJobData>(
     FLOAT_RECONCILIATION_QUEUE_NAME,
     async (job: Job<FloatReconciliationJobData>) => {
-      const log = childLoggerWithTrace(
-        job.data as unknown as Record<string, unknown>,
-      );
-      (log ?? console).info(
-        `[${FLOAT_RECONCILIATION_JOB_NAME}] Running job ${job.id}`,
-      );
-      await runFloatReconciliationJob();
+      await consumeValidatedJob("reconciliation", job, async (validatedData) => {
+        const log = childLoggerWithTrace(
+          validatedData as unknown as Record<string, unknown>,
+        );
+        (log ?? console).info(
+          `[${FLOAT_RECONCILIATION_JOB_NAME}] Running job ${job.id}`,
+        );
+        await runFloatReconciliationJob();
+      });
     },
     queueOptions,
   );

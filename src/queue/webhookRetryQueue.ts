@@ -8,6 +8,7 @@ import logger from "../utils/logger";
 import { queueOptions } from "./config";
 import { buildWebhookRetryJobOptions } from "./webhookQueue";
 import { injectTraceContext } from "./jobTracing";
+import { validateEnqueuePayload } from "./jobValidation";
 
 export const WEBHOOK_RETRY_QUEUE_NAME = "webhook-callback-retries";
 
@@ -26,15 +27,19 @@ export const webhookRetryQueue = new Queue<WebhookRetryJobData>(
   queueOptions,
 );
 
-export async function enqueueWebhookRetry(
+export function enqueueWebhookRetry(
   data: WebhookRetryJobData,
 ): Promise<void> {
+  // Synchronously validate payload at producer enqueue boundary (#2657).
+  const validated = validateEnqueuePayload("webhook", data);
   // Full-jitter exponential backoff (#2563) — see ./webhookQueue.ts.
-  await webhookRetryQueue.add("deliver", injectTraceContext(data), {
-    ...buildWebhookRetryJobOptions(),
-    removeOnComplete: { count: 200, age: 7 * 24 * 3600 },
-    removeOnFail: { count: 500, age: 30 * 24 * 3600 },
-  });
+  return webhookRetryQueue
+    .add("deliver", injectTraceContext(validated), {
+      ...buildWebhookRetryJobOptions(),
+      removeOnComplete: { count: 200, age: 7 * 24 * 3600 },
+      removeOnFail: { count: 500, age: 30 * 24 * 3600 },
+    })
+    .then(() => undefined);
 }
 
 const pendingStates = ["waiting", "delayed", "prioritized", "paused"] as const;

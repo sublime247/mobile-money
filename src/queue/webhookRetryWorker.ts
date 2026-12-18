@@ -9,6 +9,7 @@ import { capturePersistentFailure } from "./dlq";
 import { notifyDlqRetryLimitExceeded } from "./dlqNotifier";
 import { webhookWorkerSettings } from "./webhookQueue";
 import { withJobTrace } from "./jobTracing";
+import { consumeValidatedJob } from "./jobValidation";
 
 let webhookRetryWorker: Worker<WebhookRetryJobData> | null = null;
 
@@ -23,20 +24,21 @@ export function startWebhookRetryWorker(): void {
   webhookRetryWorker = new Worker<WebhookRetryJobData>(
     "webhook-callback-retries",
     async (job: Job<WebhookRetryJobData>) => {
-      // Continues the trace of whatever enqueued the retry.
-      await withJobTrace(
-        "queue.webhook.retry",
-        job.data,
-        async () => {
-          const {
-            webhookId,
-            userId,
-            url,
-            secret,
-            eventType,
-            payload,
-            useFlatPayload,
-          } = job.data;
+      await consumeValidatedJob("webhook", job, async (validatedData) => {
+        // Continues the trace of whatever enqueued the retry.
+        await withJobTrace(
+          "queue.webhook.retry",
+          validatedData,
+          async () => {
+            const {
+              webhookId,
+              userId,
+              url,
+              secret,
+              eventType,
+              payload,
+              useFlatPayload,
+            } = validatedData;
 
           logger.info(
             { webhookId, eventType, attempt: job.attemptsMade },
@@ -104,9 +106,10 @@ export function startWebhookRetryWorker(): void {
         {
           "messaging.system": "bullmq",
           "job.attempt": job.attemptsMade + 1,
-          "transaction.id": job.data.webhookId,
+          "transaction.id": validatedData.webhookId,
         },
-      );
+        );
+      });
     },
     {
       ...queueOptions,
