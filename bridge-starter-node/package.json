@@ -10,7 +10,8 @@
     "build": "tsc",
     "start": "node dist/app.js",
     "reconcile": "ts-node-dev --transpile-only src/scripts/reconcile.ts",
-    "reconcile:loop": "ts-node-dev --transpile-only src/scripts/reconcile.ts --loop"
+    "reconcile:loop": "ts-node-dev --transpile-only src/scripts/reconcile.ts --loop",
+    "test": "jest"
   },
   "keywords": [],
   "author": "",
@@ -25,7 +26,12 @@
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
+    "@types/jest": "^29.5.12",
     "@types/node": "^25.6.0",
+    "@types/supertest": "^6.0.2",
+    "jest": "^29.7.0",
+    "supertest": "^7.0.0",
+    "ts-jest": "^29.1.2",
     "ts-node-dev": "^2.0.0",
     "typescript": "^6.0.3"
   }
