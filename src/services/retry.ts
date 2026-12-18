@@ -64,6 +64,8 @@ export interface WithRetryOptions {
   maxAttempts: number;
   baseDelayMs: number;
   provider?: string;
+  /** Overrides the default transient-error classification. */
+  shouldRetry?: (error: unknown) => boolean;
   /** Called after a failed attempt when another attempt will follow */
   onRetry?: (info: { attempt: number; error: unknown }) => void | Promise<void>;
 }
@@ -85,8 +87,10 @@ export async function withRetry<T>(
       return await fn();
     } catch (error) {
       lastError = error;
-      const canRetry =
-        isTransientError(error, options.provider) && attempt < maxAttempts;
+      const retryable = options.shouldRetry
+        ? options.shouldRetry(error)
+        : isTransientError(error, options.provider);
+      const canRetry = retryable && attempt < maxAttempts;
       if (!canRetry) throw error;
 
       console.warn(

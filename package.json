@@ -55,6 +55,8 @@
     "backup:verify": "tsx src/scripts/verify-backups.ts",
     "backup:restore-test": "bash scripts/backup-restore-test.sh",
     "reindex:bloated-indexes": "tsx src/scripts/reindex-bloated-indexes.ts",
+    "openapi:generate": "tsx scripts/generate-openapi-file.ts",
+    "openapi:check": "tsx scripts/generate-openapi-file.ts --check",
     "postinstall": "npm run prepare",
     "contracts:build": "cd contracts && cargo build --target wasm32v1-none --release",
     "contracts:test": "cd contracts && cargo test",

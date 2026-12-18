@@ -30,10 +30,10 @@ jobs:
         run: npx tsx scripts/checkEnvDrift.ts
 
       - name: Check OpenAPI Specification Drift
-        run: npx tsx scripts/generate-openapi-file.ts --check
+        run: npm run openapi:check
 
       - name: Run OpenAPI Drift Tests
-        run: npx tsx --test scripts/tests/checkOpenApiDrift.test.ts
+        run: npx tsx --test scripts/tests/checkOpenApiDrift.test.ts tests/openapi-docs.test.mjs
 
   migration-rollback:
     name: Migration Rollback Verification

@@ -8,7 +8,7 @@ import {
   emitPoolMetrics,
   dbPoolAcquireDurationSeconds,
 } from "../utils/metrics";
-import { startDeadlockDetector } from "./deadlockDetector";
+import { startDeadlockDetector, withDeadlockRetry } from "./deadlockDetector";
 import { IS_SANDBOX, SANDBOX_DATABASE_URL, DATABASE_URL, DR_DATABASE_URL } from "./env";
 import { isTransientDatabaseConnectionError } from "./databaseErrors";
 import { getDbRoutingContext } from "../middleware/readReplicaRouting";
@@ -1365,21 +1365,25 @@ export async function getPoolStats(): Promise<{
 export async function executeTransaction(
   queries: Array<{ text: string; params?: unknown[] }>
 ): Promise<void> {
-  const client = await pool.connect();
-  
-  try {
-    await client.query('BEGIN');
-    
-    for (const query of queries) {
-      await client.query(query.text, query.params);
+  // The whole transaction is re-run on deadlock / serialization failure:
+  // PostgreSQL has already rolled it back, so replaying the queries is safe.
+  await withDeadlockRetry("executeTransaction", async () => {
+    const client = await pool.connect();
+
+    try {
+      await client.query('BEGIN');
+
+      for (const query of queries) {
+        await client.query(query.text, query.params);
+      }
+
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK');
+      throw error;
+    } finally {
+      // Crucial: Releases the connection regardless of success or timeout failure
+      client.release();
     }
-    
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  } finally {
-    // Crucial: Releases the connection regardless of success or timeout failure
-    client.release();
-  }
+  });
 }

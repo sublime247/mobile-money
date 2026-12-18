@@ -2,11 +2,14 @@ jest.mock("../../config/database", () => ({
   pool: { query: jest.fn() },
 }));
 
-const mockQuery = require("../../config/database").pool.query as jest.Mock;
+// jest.resetModules() re-runs the mock factory, so grab the fresh mock after
+// each reset — the job module imported in the test sees that instance.
+let mockQuery: jest.Mock;
 
 beforeEach(() => {
   jest.resetModules();
   jest.clearAllMocks();
+  mockQuery = require("../../config/database").pool.query as jest.Mock;
   jest.spyOn(console, "info").mockImplementation(() => {});
   jest.spyOn(console, "error").mockImplementation(() => {});
 
@@ -22,6 +25,7 @@ beforeEach(() => {
   process.env.INDEX_REINDEX_MIN_SIZE_MB = "1";
   process.env.INDEX_REINDEX_MAX_SCAN_COUNT = "10";
   process.env.INDEX_REINDEX_MAX_ACTIVE_CONNECTIONS = "5";
+  process.env.INDEX_REINDEX_PEAK_HOURS = "";
 });
 
 afterEach(() => {
@@ -38,6 +42,7 @@ afterEach(() => {
   delete process.env.INDEX_REINDEX_MIN_SIZE_MB;
   delete process.env.INDEX_REINDEX_MAX_SCAN_COUNT;
   delete process.env.INDEX_REINDEX_MAX_ACTIVE_CONNECTIONS;
+  delete process.env.INDEX_REINDEX_PEAK_HOURS;
 });
 
 describe("runIndexReindexJob", () => {
@@ -76,9 +81,13 @@ describe("runIndexReindexJob", () => {
             tablename: "transactions",
             indexname: "idx_transactions_created_at",
             size_bytes: "104857600",
-            size_mb: "100",
             idx_scan: 0,
-            last_activity: "Never",
+            reltuples: 1000,
+            key_width: 8,
+            block_size: 8192,
+            fillfactor: null,
+            n_live_tup: 1000,
+            n_dead_tup: 5000,
           },
         ],
       })
