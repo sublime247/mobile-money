@@ -5,6 +5,7 @@ import { PaymentLinkModel } from "../models/paymentLink";
 import { TransactionModel, TransactionStatus } from "../models/transaction";
 import { KYCService } from "../services/kyc/kycService";
 import { TransactionLimitService } from "../services/transactionLimit/transactionLimitService";
+import { translate } from "../utils/i18n";
 
 const paymentLinkModel = new PaymentLinkModel();
 const transactionModel = new TransactionModel();
@@ -114,14 +115,17 @@ export async function renderPaymentLinkLandingHandler(
 
     // Validate expiration
     if (link.expiresAt && new Date(link.expiresAt) < new Date()) {
-      return renderStaticErrorPage(res, "This payment link has expired.");
+      return renderStaticErrorPage(
+        res,
+        translate("errors.PAYMENT_LINK_EXPIRED", req.locale),
+      );
     }
 
     // Validate one-time usage
     if (link.isOneTime && link.isUsed) {
       return renderStaticErrorPage(
         res,
-        "This one-time payment link has already been used.",
+        translate("errors.PAYMENT_LINK_ALREADY_USED", req.locale),
       );
     }
 
@@ -166,14 +170,19 @@ export async function processPaymentHandler(
 
     // Validate expiration
     if (link.expiresAt && new Date(link.expiresAt) < new Date()) {
-      return res.status(400).json({ error: "This payment link has expired" });
+      return res.status(410).json({
+        error: translate("errors.PAYMENT_LINK_EXPIRED", req.locale),
+      });
     }
 
-    // Validate one-time usage
-    if (link.isOneTime && link.isUsed) {
-      return res
-        .status(400)
-        .json({ error: "This one-time payment link has already been used" });
+    // Validate one-time usage - atomic check
+    if (link.isOneTime) {
+      const marked = await paymentLinkModel.markAsUsedIfAvailable(link.id);
+      if (!marked) {
+        return res.status(409).json({
+          error: translate("errors.PAYMENT_LINK_ALREADY_USED", req.locale),
+        });
+      }
     }
 
     const limitCheck = await transactionLimitService.checkTransactionLimit(
@@ -206,12 +215,9 @@ export async function processPaymentHandler(
       locationMetadata: null,
     });
     if (!transaction) {
-      return res.status(500).json({ error: "Failed to create payment transaction" });
-    }
-
-    // Mark payment link as used if one-time
-    if (link.isOneTime) {
-      await paymentLinkModel.markAsUsed(link.id);
+      return res
+        .status(500)
+        .json({ error: "Failed to create payment transaction" });
     }
 
     // Submit job to queue worker for processing the deposit transaction
