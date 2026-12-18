@@ -4,6 +4,7 @@ import { StatsService } from "../services/statsService";
 import { Cache } from "../services/cache";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
+import { isQueryCanceledError } from "../config/databaseErrors";
 
 const statsService = new StatsService();
 
@@ -57,6 +58,20 @@ export class StatsController {
       return res.json(response);
     } catch (error) {
       logger.error("Error fetching stats:", error);
+
+      // Map PostgreSQL timeout error (57014) to HTTP 504 with retry-after guidance
+      if (isQueryCanceledError(error)) {
+        res.setHeader("Retry-After", "30");
+        throw createError(
+          ERROR_CODES.QUERY_TIMEOUT,
+          "Query timeout - please retry with a smaller date range",
+          {
+            error: "Query timeout",
+            retryAfter: 30,
+          },
+        );
+      }
+
       throw createError(
         ERROR_CODES.INTERNAL_ERROR,
         "Failed to calculate statistics",

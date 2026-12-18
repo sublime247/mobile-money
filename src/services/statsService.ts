@@ -1,5 +1,5 @@
 import logger from "../utils/logger";
-import { pool } from "../config/database";
+import { pool, queryWithTimeoutGuard } from "../config/database";
 import {
   calculateStellarReserve,
   ReserveInfo,
@@ -57,7 +57,7 @@ export class StatsService {
       ${range.conditions ? `WHERE ${range.conditions}` : ""}
     `;
 
-    const { rows } = await pool.query(query, range.params);
+    const { rows } = await queryWithTimeoutGuard(query, range.params);
     const row = rows[0];
 
     const total = parseInt(row.total);
@@ -98,7 +98,7 @@ export class StatsService {
       ORDER BY period ASC
     `;
 
-    const { rows } = await pool.query(query, params);
+    const { rows } = await queryWithTimeoutGuard(query, params);
 
     const byProvider: ProviderStats = {};
     const trends: TrendPoint[] = [];
