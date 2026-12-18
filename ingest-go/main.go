@@ -20,14 +20,19 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
+	"os/signal"
 	"runtime"
 	"runtime/pprof"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -48,15 +53,29 @@ func getEnv(key, fallback string) string {
 	return fallback
 }
 
+func getEnvInt(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
 var (
-	port         = getEnv("PORT", "3002")
-	redisURL     = getEnv("REDIS_URL", "redis://localhost:6379")
-	natsURL      = getEnv("NATS_URL", "nats://localhost:4222")
-	redisEnabled = getEnv("REDIS_ENABLED", "true") != "false"
-	natsEnabled  = getEnv("NATS_ENABLED", "false") == "true"
-	redisStream  = getEnv("REDIS_STREAM", "callbacks")
-	natsSubject  = getEnv("NATS_SUBJECT", "callbacks.ingest")
-	sentryDSN    = getEnv("SENTRY_DSN", "")
+	port            = getEnv("PORT", "3002")
+	redisURL        = getEnv("REDIS_URL", "redis://localhost:6379")
+	natsURL         = getEnv("NATS_URL", "nats://localhost:4222")
+	redisEnabled    = getEnv("REDIS_ENABLED", "true") != "false"
+	natsEnabled     = getEnv("NATS_ENABLED", "false") == "true"
+	redisStream     = getEnv("REDIS_STREAM", "callbacks")
+	natsSubject     = getEnv("NATS_SUBJECT", "callbacks.ingest")
+	sentryDSN       = getEnv("SENTRY_DSN", "")
+	shutdownTimeout = time.Duration(getEnvInt("SHUTDOWN_TIMEOUT_SECONDS", 15)) * time.Second
+	dedupTTL        = time.Duration(getEnvInt("INGEST_DEDUP_TTL_SECONDS", 24*60*60)) * time.Second
+	redisFailOpen   = getEnv("REDIS_FAIL_OPEN", "false") == "true"
+
+	logger = slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 )
 
 // ---------------------------------------------------------------------------
@@ -203,6 +222,11 @@ func parseCallbackPayload(body []byte) (*CallbackPayload, error) {
 		bufferPool.Put(buf)
 	}
 
+	if err := payload.Validate(); err != nil {
+		payloadPool.Put(payload)
+		return nil, err
+	}
+
 	return payload, nil
 }
 
@@ -267,9 +291,9 @@ func getFloatField(v *fastjson.Value, key string) (float64, error) {
 // ---------------------------------------------------------------------------
 
 var (
-	rdb          *redis.Client
-	natsCtrl     *natsController
-	ctx          = context.Background()
+	rdb      *redis.Client
+	natsCtrl *natsController
+	ctx      = context.Background()
 )
 
 func initMessaging() error {
@@ -282,7 +306,7 @@ func initMessaging() error {
 		if err := rdb.Ping(ctx).Err(); err != nil {
 			return fmt.Errorf("redis ping: %w", err)
 		}
-		log.Printf("[redis] connected to %s", redisURL)
+		logger.Info("redis connected")
 	}
 
 	if natsEnabled {
@@ -294,7 +318,89 @@ func initMessaging() error {
 	return nil
 }
 
-func publish(p *CallbackPayload) error {
+func runShutdown(shutdownCtx context.Context, closeDeps func() error) error {
+	done := make(chan error, 1)
+	go func() { done <- closeDeps() }()
+
+	select {
+	case err := <-done:
+		return err
+	case <-shutdownCtx.Done():
+		return shutdownCtx.Err()
+	}
+}
+
+func shutdownMessaging(shutdownCtx context.Context) error {
+	return runShutdown(shutdownCtx, func() error {
+		var closeErr error
+		if natsCtrl != nil {
+			if err := natsCtrl.Drain(); err != nil {
+				closeErr = err
+			} else {
+				logger.Info("nats drained and disconnected")
+			}
+		}
+		if rdb != nil {
+			if err := rdb.Close(); err != nil {
+				closeErr = fmt.Errorf("redis close: %w", err)
+			} else {
+				logger.Info("redis disconnected")
+			}
+		}
+		return closeErr
+	})
+}
+
+type publishResult struct {
+	Duplicate bool
+}
+
+func dedupEventID(p *CallbackPayload) string {
+	for _, key := range []string{"external_event_id", "externalEventId", "event_id"} {
+		if v, ok := p.Metadata[key].(string); ok {
+			if v = strings.TrimSpace(v); v != "" {
+				return v
+			}
+		}
+	}
+	return p.Reference
+}
+
+func dedupKey(provider, eventID string) string {
+	return "ingest:dedup:" + hex.EncodeToString([]byte(provider)) + ":" + hex.EncodeToString([]byte(eventID))
+}
+
+type dedupClient interface {
+	SetNX(ctx context.Context, key string, value interface{}, expiration time.Duration) *redis.BoolCmd
+}
+
+func reserveEventWith(ctx context.Context, client dedupClient, p *CallbackPayload, failOpen bool) (bool, error) {
+	if client == nil {
+		return false, nil
+	}
+	ok, err := client.SetNX(ctx, dedupKey(p.Provider, dedupEventID(p)), "1", dedupTTL).Result()
+	if err != nil {
+		if failOpen {
+			logger.Warn("dedup cache unavailable; failing open", "provider", p.Provider, "reference", p.Reference, "error", err)
+			return false, nil
+		}
+		return false, fmt.Errorf("redis dedup: %w", err)
+	}
+	if !ok {
+		ingestDuplicatesSkippedTotal.Inc(p.Provider)
+		return true, nil
+	}
+	return false, nil
+}
+
+func reserveEvent(ctx context.Context, p *CallbackPayload) (bool, error) {
+	if !redisEnabled || rdb == nil {
+		return false, nil
+	}
+	return reserveEventWith(ctx, rdb, p, redisFailOpen)
+}
+
+func publish(ctx context.Context, p *CallbackPayload, requestID string) (publishResult, error) {
 	// Get or create marshaled JSON from pool buffer
 	buf := bufferPool.Get().([]byte)[:0]
 	defer bufferPool.Put(buf)
@@ -302,11 +408,19 @@ func publish(p *CallbackPayload) error {
 	var err error
 	buf, err = json.Marshal(p)
 	if err != nil {
-		return err
+		return publishResult{}, err
 	}
 
 	// Store marshaled form in payload for potential reuse
 	p.marshaled = buf
+
+	dup, err := reserveEvent(ctx, p)
+	if err != nil {
+		return publishResult{}, err
+	}
+	if dup {
+		return publishResult{Duplicate: true}, nil
+	}
 
 	if redisEnabled && rdb != nil {
 		// Redis Streams — at-least-once, persistent
@@ -320,22 +434,69 @@ func publish(p *CallbackPayload) error {
 				"data":       string(buf), // Use cached marshaled data
 			},
 		}).Err(); err != nil {
-			return fmt.Errorf("redis xadd: %w", err)
+			return publishResult{}, fmt.Errorf("redis xadd: %w", err)
 		}
 	}
 
 	if natsEnabled && natsCtrl != nil {
-		if err := natsCtrl.Publish(natsSubject, buf); err != nil {
-			return err
+		if err := natsCtrl.Publish(natsSubject, buf, requestID); err != nil {
+			return publishResult{}, err
 		}
 	}
 
-	return nil
+	return publishResult{Duplicate: false}, nil
 }
 
 // ---------------------------------------------------------------------------
 // HTTP handlers
 // ---------------------------------------------------------------------------
+
+type ctxKey string
+
+const requestIDKey ctxKey = "requestId"
+
+func newRequestID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 10)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func requestIDFromCtx(ctx *fasthttp.RequestCtx) string {
+	rid := strings.TrimSpace(string(ctx.Request.Header.Peek("X-Request-ID")))
+	if rid == "" {
+		rid = strings.TrimSpace(string(ctx.Request.Header.Peek("X-Request-Id")))
+	}
+	if rid == "" {
+		rid = newRequestID()
+	}
+	ctx.Request.Header.Set("X-Request-ID", rid)
+	ctx.Response.Header.Set("X-Request-ID", rid)
+	ctx.SetUserValue(requestIDKey, rid)
+	return rid
+}
+
+func requestID(ctx *fasthttp.RequestCtx) string {
+	rid, _ := ctx.UserValue(requestIDKey).(string)
+	if rid == "" {
+		return requestIDFromCtx(ctx)
+	}
+	return rid
+}
+
+func withRequestID(ctx *fasthttp.RequestCtx, handler func(*fasthttp.RequestCtx)) {
+	rid := requestIDFromCtx(ctx)
+	start := time.Now()
+	handler(ctx)
+	logger.Info("request completed",
+		"requestId", rid,
+		"method", string(ctx.Method()),
+		"path", string(ctx.Path()),
+		"status", ctx.Response.StatusCode(),
+		"durationMs", time.Since(start).Milliseconds(),
+	)
+}
 
 func handleIngest(ctx *fasthttp.RequestCtx) {
 	if !ctx.IsPost() {
@@ -343,12 +504,14 @@ func handleIngest(ctx *fasthttp.RequestCtx) {
 		return
 	}
 
+	rid := requestID(ctx)
 	eventsReceived.Add(1)
 	start := time.Now()
 	defer func() { ingestLatency.observe(time.Since(start).Seconds()) }()
 
 	payload, err := parseCallbackPayload(ctx.PostBody())
 	if err != nil {
+		logger.Warn("invalid ingest payload", "requestId", rid, "error", err)
 		ctx.SetStatusCode(fasthttp.StatusBadRequest)
 		ctx.SetBodyString(`{"error":"invalid JSON"}`)
 		return
@@ -356,20 +519,31 @@ func handleIngest(ctx *fasthttp.RequestCtx) {
 	defer releasePayload(payload)
 
 	if err := payload.Validate(); err != nil {
+		logger.Warn("invalid ingest payload", "requestId", rid, "provider", payload.Provider, "reference", payload.Reference, "error", err)
 		ctx.SetStatusCode(fasthttp.StatusBadRequest)
 		fmt.Fprintf(ctx, `{"error":%q}`, err.Error())
 		return
 	}
 
-	if err := publish(payload); err != nil {
+	eventID := dedupEventID(payload)
+	result, err := publish(context.Background(), payload, rid)
+	if err != nil {
 		sentry.CaptureException(err)
-		log.Printf("[ingest] publish error: %v", err)
+		logger.Error("publish failed", "requestId", rid, "provider", payload.Provider, "eventId", eventID, "reference", payload.Reference, "eventType", payload.EventType, "error", err)
 		ctx.SetStatusCode(fasthttp.StatusInternalServerError)
 		ctx.SetBodyString(`{"error":"publish failed"}`)
 		return
 	}
 
+	if result.Duplicate {
+		logger.Info("duplicate event skipped", "requestId", rid, "provider", payload.Provider, "eventId", eventID, "reference", payload.Reference, "eventType", payload.EventType)
+		ctx.SetStatusCode(fasthttp.StatusOK)
+		fmt.Fprintf(ctx, `{"status":"duplicate","reference":%q}`, payload.Reference)
+		return
+	}
+
 	eventsPublished.Add(1)
+	logger.Info("event accepted", "requestId", rid, "provider", payload.Provider, "eventId", eventID, "reference", payload.Reference, "eventType", payload.EventType)
 	ctx.SetStatusCode(fasthttp.StatusAccepted)
 	fmt.Fprintf(ctx, `{"status":"accepted","reference":%q}`, payload.Reference)
 }
@@ -464,24 +638,26 @@ func handlePprof(ctx *fasthttp.RequestCtx) {
 
 func router(ctx *fasthttp.RequestCtx) {
 	ctx.SetContentType("application/json")
-	switch string(ctx.Path()) {
-	case "/ingest":
-		handleIngest(ctx)
-	case "/health":
-		handleHealth(ctx)
-	case "/healthz":
-		handleHealthz(ctx)
-	case "/readyz":
-		handleReadyz(ctx)
-	case "/metrics":
-		handlePrometheus(ctx)
-	case "/debug/memory":
-		handleMetrics(ctx)
-	case "/pprof":
-		handlePprof(ctx)
-	default:
-		ctx.SetStatusCode(fasthttp.StatusNotFound)
-	}
+	withRequestID(ctx, func(ctx *fasthttp.RequestCtx) {
+		switch string(ctx.Path()) {
+		case "/ingest":
+			handleIngest(ctx)
+		case "/health":
+			handleHealth(ctx)
+		case "/healthz":
+			handleHealthz(ctx)
+		case "/readyz":
+			handleReadyz(ctx)
+		case "/metrics":
+			handlePrometheus(ctx)
+		case "/debug/memory":
+			handleMetrics(ctx)
+		case "/pprof":
+			handlePprof(ctx)
+		default:
+			ctx.SetStatusCode(fasthttp.StatusNotFound)
+		}
+	})
 }
 
 // ---------------------------------------------------------------------------
@@ -496,21 +672,21 @@ func main() {
 			Environment:      getEnv("NODE_ENV", "development"),
 		})
 		if err != nil {
-			log.Printf("Sentry initialization failed: %v", err)
+			logger.Error("Sentry initialization failed", "error", err)
 		} else {
-			log.Printf("[sentry] initialized for environment: %s", getEnv("NODE_ENV", "development"))
+			logger.Info("sentry initialized", "environment", getEnv("NODE_ENV", "development"))
 			defer sentry.Flush(2 * time.Second)
 		}
 	}
 
 	if err := initMessaging(); err != nil {
 		sentry.CaptureException(err)
-		log.Fatalf("[ingest-go] messaging init failed: %v", err)
+		logger.Error("messaging init failed", "error", err)
+		os.Exit(1)
 	}
 
 	portInt, _ := strconv.Atoi(port)
 	addr := fmt.Sprintf("0.0.0.0:%d", portInt)
-	log.Printf("[ingest-go] listening on :%s", port)
 
 	server := &fasthttp.Server{
 		Handler:            router,
@@ -520,8 +696,35 @@ func main() {
 		Concurrency:        256 * 1024,
 	}
 
-	if err := server.ListenAndServe(addr); err != nil {
-		sentry.CaptureException(err)
-		log.Fatalf("[ingest-go] server error: %v", err)
+	serveErr := make(chan error, 1)
+	go func() {
+		logger.Info("ingest-go listening", "addr", addr)
+		serveErr <- server.ListenAndServe(addr)
+	}()
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	select {
+	case err := <-serveErr:
+		if err != nil {
+			sentry.CaptureException(err)
+			logger.Error("server error", "error", err)
+			_ = shutdownMessaging(context.Background())
+			os.Exit(1)
+		}
+	case <-sigCtx.Done():
+		logger.Info("shutdown signal received", "signal", sigCtx.Err().Error(), "timeout", shutdownTimeout.String())
 	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	if err := server.ShutdownWithContext(shutdownCtx); err != nil {
+		logger.Error("http shutdown error", "error", err)
+	}
+	if err := shutdownMessaging(shutdownCtx); err != nil {
+		logger.Error("dependency shutdown error", "error", err)
+	}
+	logger.Info("shutdown complete")
 }
