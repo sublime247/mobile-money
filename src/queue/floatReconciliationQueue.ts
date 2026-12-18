@@ -1,5 +1,6 @@
 import { Queue } from "bullmq";
 import { queueOptions } from "./config";
+import { validateEnqueuePayload } from "./jobValidation";
 
 export const FLOAT_RECONCILIATION_QUEUE_NAME = "float-reconciliation";
 export const FLOAT_RECONCILIATION_JOB_NAME = "reconcile-provider-floats";
@@ -22,11 +23,12 @@ function getCronPattern(): string {
   return process.env.FLOAT_RECONCILIATION_CRON || DEFAULT_CRON_PATTERN;
 }
 
-export async function scheduleFloatReconciliationJob(): Promise<void> {
-  await floatReconciliationQueue.add(
-    FLOAT_RECONCILIATION_JOB_NAME,
-    { triggeredBy: "scheduler" },
-    {
+export function scheduleFloatReconciliationJob(): Promise<void> {
+  const payload = validateEnqueuePayload("reconciliation", {
+    triggeredBy: "scheduler",
+  }) as FloatReconciliationJobData;
+  return floatReconciliationQueue
+    .add(FLOAT_RECONCILIATION_JOB_NAME, payload, {
       jobId: FLOAT_RECONCILIATION_JOB_NAME,
       repeat: { pattern: getCronPattern() },
       removeOnComplete: {
@@ -48,8 +50,8 @@ export async function scheduleFloatReconciliationJob(): Promise<void> {
           10,
         ),
       },
-    },
-  );
+    })
+    .then(() => undefined);
 }
 
 export async function closeFloatReconciliationQueue(): Promise<void> {

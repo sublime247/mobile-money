@@ -3,6 +3,8 @@ const mockUpdateStatus = jest.fn();
 const mockLoggerInfo = jest.fn();
 const mockLoggerWarn = jest.fn();
 const mockLoggerError = jest.fn();
+const mockStaleCounterInc = jest.fn();
+const mockRecordTransactionMetrics = jest.fn();
 
 jest.mock("../../src/config/database", () => ({
   pool: { query: (...args: unknown[]) => mockPoolQuery(...args) },
@@ -28,12 +30,23 @@ jest.mock("../../src/utils/logger", () => ({
   },
 }));
 
+jest.mock("../../src/utils/metrics", () => ({
+  recordTransactionMetrics: (...args: unknown[]) =>
+    mockRecordTransactionMetrics(...args),
+  staleTransactionsResolvedTotal: {
+    inc: (...args: unknown[]) => mockStaleCounterInc(...args),
+  },
+}));
+
 // Mock the entire service module to avoid pulling in axios/provider dependencies
 jest.mock("../../src/services/mobilemoney/mobileMoneyService", () => ({
   MobileMoneyService: jest.fn(),
 }));
 
-import { runStaleTransactionWatchdog } from "../../src/jobs/staleTransactionWatchdog";
+import {
+  runStaleTransactionWatchdog,
+  type StaleTransactionAuditEvent,
+} from "../../src/jobs/staleTransactionWatchdog";
 import { MobileMoneyService } from "../../src/services/mobilemoney/mobileMoneyService";
 
 function makeService(
@@ -65,6 +78,7 @@ beforeEach(() => {
 
 afterEach(() => {
   delete process.env.STALE_TRANSACTION_HOURS;
+  delete process.env.STALE_TX_TIMEOUT_MINUTES;
 });
 
 describe("runStaleTransactionWatchdog", () => {
@@ -219,5 +233,191 @@ describe("runStaleTransactionWatchdog", () => {
     await runStaleTransactionWatchdog(makeService({}));
 
     expect(mockPoolQuery).toHaveBeenCalledWith(expect.stringContaining("12 hours"));
+  });
+
+  // ── Issue #2654: Hung intermediate states, STALE_TX_TIMEOUT_MINUTES, refund, audit & metrics ──
+
+  it("queries non-terminal intermediate states older than STALE_TX_TIMEOUT_MINUTES via indexed scan", async () => {
+    process.env.STALE_TX_TIMEOUT_MINUTES = "45";
+    mockPoolQuery.mockResolvedValueOnce({ rows: [] });
+
+    const summary = await runStaleTransactionWatchdog(makeService({}));
+
+    expect(summary).toEqual({
+      scanned: 0,
+      resolved: 0,
+      failed: 0,
+      expired: 0,
+      refunded: 0,
+      errors: 0,
+    });
+    const sql = mockPoolQuery.mock.calls[0][0] as string;
+    expect(sql).toContain("status IN ('pending', 'processing', 'awaiting_provider')");
+    expect(sql).toContain("updated_at < NOW() - INTERVAL '45 minutes'");
+  });
+
+  it("recovers a hung PROCESSING order when provider confirms completion (no refund triggered)", async () => {
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          id: "tx-proc-1",
+          reference_number: "REF-PROC-1",
+          provider: "mtn",
+          status: "processing",
+          created_at: new Date(),
+          updated_at: new Date(),
+        },
+      ],
+    });
+
+    const service = makeService({ "REF-PROC-1": "completed" });
+    const onTriggerRefund = jest.fn(async () => undefined);
+    const auditEvents: StaleTransactionAuditEvent[] = [];
+
+    const summary = await runStaleTransactionWatchdog({
+      service,
+      timeoutMinutes: 30,
+      skipMtnProactiveWatchdog: true,
+      onTriggerRefund,
+      emitAuditEvent: (evt) => {
+        auditEvents.push(evt);
+      },
+    });
+
+    expect(service.getTransactionStatus).toHaveBeenCalledTimes(1);
+    expect(service.getTransactionStatus).toHaveBeenCalledWith("mtn", "REF-PROC-1");
+    expect(mockUpdateStatus).toHaveBeenCalledWith("tx-proc-1", "completed");
+    expect(onTriggerRefund).not.toHaveBeenCalled();
+    expect(mockStaleCounterInc).toHaveBeenCalledWith({
+      provider: "mtn",
+      outcome: "completed",
+    });
+    expect(auditEvents).toHaveLength(1);
+    expect(auditEvents[0]).toMatchObject({
+      event: "stale_transaction_resolved",
+      transactionId: "tx-proc-1",
+      referenceNumber: "REF-PROC-1",
+      provider: "mtn",
+      previousStatus: "processing",
+      newStatus: "completed",
+      providerStatus: "completed",
+      refundTriggered: false,
+      reason: "provider_confirmed_completed",
+    });
+    expect(summary).toEqual({
+      scanned: 1,
+      resolved: 1,
+      failed: 0,
+      expired: 0,
+      refunded: 0,
+      errors: 0,
+    });
+  });
+
+  it("queries provider once and transitions hung AWAITING_PROVIDER order to FAILED with refund on timeout", async () => {
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          id: "tx-await-1",
+          reference_number: "REF-AWAIT-1",
+          provider: "airtel",
+          status: "awaiting_provider",
+          created_at: new Date(),
+          updated_at: new Date(),
+        },
+      ],
+    });
+
+    const service = makeService({ "REF-AWAIT-1": "pending" });
+    const onTriggerRefund = jest.fn(async () => undefined);
+    const auditEvents: StaleTransactionAuditEvent[] = [];
+
+    const summary = await runStaleTransactionWatchdog({
+      service,
+      timeoutMinutes: 30,
+      skipMtnProactiveWatchdog: true,
+      onTriggerRefund,
+      emitAuditEvent: (evt) => {
+        auditEvents.push(evt);
+      },
+    });
+
+    expect(service.getTransactionStatus).toHaveBeenCalledTimes(1);
+    expect(service.getTransactionStatus).toHaveBeenCalledWith("airtel", "REF-AWAIT-1");
+    expect(mockUpdateStatus).toHaveBeenCalledWith("tx-await-1", "failed");
+    expect(onTriggerRefund).toHaveBeenCalledTimes(1);
+    expect(onTriggerRefund).toHaveBeenCalledWith(
+      expect.objectContaining({ id: "tx-await-1", reference_number: "REF-AWAIT-1" }),
+      "corridor_sla_timeout_pending",
+    );
+    expect(mockStaleCounterInc).toHaveBeenCalledWith({
+      provider: "airtel",
+      outcome: "failed",
+    });
+    expect(auditEvents).toHaveLength(1);
+    expect(auditEvents[0]).toMatchObject({
+      event: "stale_transaction_resolved",
+      transactionId: "tx-await-1",
+      previousStatus: "awaiting_provider",
+      newStatus: "failed",
+      providerStatus: "pending",
+      refundTriggered: true,
+      reason: "corridor_sla_timeout_pending",
+    });
+    expect(summary).toEqual({
+      scanned: 1,
+      resolved: 0,
+      failed: 1,
+      expired: 0,
+      refunded: 1,
+      errors: 0,
+    });
+  });
+
+  it("transitions hung PROCESSING order to FAILED and triggers refund when provider is unreachable", async () => {
+    mockPoolQuery.mockResolvedValueOnce({
+      rows: [
+        {
+          id: "tx-proc-unreach",
+          reference_number: "REF-UNREACH-1",
+          provider: "orange",
+          status: "processing",
+          created_at: new Date(),
+          updated_at: new Date(),
+        },
+      ],
+    });
+
+    const service = makeUnreachableService();
+    const onTriggerRefund = jest.fn(async () => undefined);
+    const auditEvents: StaleTransactionAuditEvent[] = [];
+
+    const summary = await runStaleTransactionWatchdog({
+      service,
+      timeoutMinutes: 60,
+      skipMtnProactiveWatchdog: true,
+      onTriggerRefund,
+      emitAuditEvent: (evt) => {
+        auditEvents.push(evt);
+      },
+    });
+
+    expect(service.getTransactionStatus).toHaveBeenCalledTimes(1);
+    expect(mockUpdateStatus).toHaveBeenCalledWith("tx-proc-unreach", "failed");
+    expect(onTriggerRefund).toHaveBeenCalledTimes(1);
+    expect(mockStaleCounterInc).toHaveBeenCalledWith({
+      provider: "orange",
+      outcome: "failed",
+    });
+    expect(auditEvents[0]).toMatchObject({
+      transactionId: "tx-proc-unreach",
+      previousStatus: "processing",
+      newStatus: "failed",
+      providerStatus: "unreachable",
+      refundTriggered: true,
+      reason: "provider_status_unreachable",
+    });
+    expect(summary.failed).toBe(1);
+    expect(summary.refunded).toBe(1);
   });
 });

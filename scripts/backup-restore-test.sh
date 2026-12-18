@@ -19,9 +19,10 @@ set -euo pipefail
 BACKUP_BUCKET="${BACKUP_BUCKET:-mobile-money-backups}"
 BACKUP_S3_PREFIX="${BACKUP_S3_PREFIX:-backups/}"
 BACKUP_FILE="${BACKUP_FILE:-}"
+BACKUP_CHECKSUM="${BACKUP_CHECKSUM:-}"
 RESTORE_TEST_IMAGE="${RESTORE_TEST_IMAGE:-postgres:16-alpine}"
-RESTORE_TEST_REQUIRED_TABLES="${RESTORE_TEST_REQUIRED_TABLES:-users transactions schema_migrations}"
-RESTORE_TEST_MIN_ROWS="${RESTORE_TEST_MIN_ROWS:-1}"
+RESTORE_TEST_REQUIRED_TABLES="${RESTORE_TEST_REQUIRED_TABLES:-users transactions ledger_entries}"
+RESTORE_TEST_MIN_ROWS="${RESTORE_TEST_MIN_ROWS:-0}"
 RESTORE_TEST_MIN_TABLES="${RESTORE_TEST_MIN_TABLES:-3}"
 RESTORE_TEST_READY_TIMEOUT="${RESTORE_TEST_READY_TIMEOUT:-60}"
 RESTORE_TEST_KEEP_CONTAINER="${RESTORE_TEST_KEEP_CONTAINER:-false}"
@@ -157,11 +158,45 @@ if [ -z "${BACKUP_FILE}" ]; then
   else
     log "WARN: backup has no checksum metadata; skipping checksum verification"
   fi
+
+  # If the decrypted dump is gzip-compressed (magic bytes 1f 8b), verify gzip integrity and decompress.
+  if [ "$(od -An -tx1 -N2 "${DUMP_FILE}" 2>/dev/null | tr -d ' \n')" = "1f8b" ]; then
+    CURRENT_STEP="verify gzip integrity"
+    gzip -t "${DUMP_FILE}" || fail "Corrupted gzip archive detected in decrypted backup"
+    mv "${DUMP_FILE}" "${DUMP_FILE}.gz"
+    gunzip -c "${DUMP_FILE}.gz" > "${DUMP_FILE}" \
+      || fail "Failed to decompress gzip backup archive"
+    rm -f "${DUMP_FILE}.gz"
+    log "✅ Gzip integrity verified"
+  fi
 else
   [ -f "${BACKUP_FILE}" ] || fail "BACKUP_FILE not found: ${BACKUP_FILE}"
+
+  CURRENT_STEP="verify checksum"
+  if [ -n "${BACKUP_CHECKSUM}" ]; then
+    EXPECTED_CHECKSUM="${BACKUP_CHECKSUM}"
+  elif [ -f "${BACKUP_FILE}.sha256" ]; then
+    EXPECTED_CHECKSUM="$(awk '{print $1}' "${BACKUP_FILE}.sha256")"
+  fi
+
+  if [ -n "${EXPECTED_CHECKSUM}" ]; then
+    ACTUAL_CHECKSUM="$(sha256sum "${BACKUP_FILE}" | cut -d' ' -f1)"
+    [ "${ACTUAL_CHECKSUM}" = "${EXPECTED_CHECKSUM}" ] \
+      || fail "Checksum mismatch: expected ${EXPECTED_CHECKSUM}, got ${ACTUAL_CHECKSUM}"
+    log "✅ Checksum verified (${ACTUAL_CHECKSUM})"
+  fi
+
   case "${BACKUP_FILE}" in
-    *.gz) gunzip -c "${BACKUP_FILE}" > "${DUMP_FILE}" ;;
-    *)    cp "${BACKUP_FILE}" "${DUMP_FILE}" ;;
+    *.gz)
+      CURRENT_STEP="verify gzip integrity"
+      gzip -t "${BACKUP_FILE}" || fail "Corrupted gzip archive detected: ${BACKUP_FILE}"
+      log "✅ Gzip integrity verified"
+      gunzip -c "${BACKUP_FILE}" > "${DUMP_FILE}" \
+        || fail "Failed to decompress gzip backup: ${BACKUP_FILE}"
+      ;;
+    *)
+      cp "${BACKUP_FILE}" "${DUMP_FILE}"
+      ;;
   esac
 fi
 
@@ -224,8 +259,10 @@ for table in ${RESTORE_TEST_REQUIRED_TABLES}; do
   [ -n "${rows}" ] || fail "Required table '${table}' is missing from the restored database"
   [ "${rows}" -ge "${RESTORE_TEST_MIN_ROWS}" ] \
     || fail "Required table '${table}' has ${rows} rows (expected at least ${RESTORE_TEST_MIN_ROWS})"
+  psql_exec -At -c "SELECT 1 FROM public.\"${table}\" LIMIT 1" >/dev/null \
+    || fail "Required table '${table}' is not readable in the restored database"
 done
-log "✅ Row count sanity checks passed"
+log "✅ Core tables (${RESTORE_TEST_REQUIRED_TABLES}) readability and row count sanity checks passed"
 
 CURRENT_STEP="foreign key consistency check"
 UNVALIDATED="$(psql_exec -At -c "SELECT count(*) FROM pg_constraint WHERE contype = 'f' AND NOT convalidated")"

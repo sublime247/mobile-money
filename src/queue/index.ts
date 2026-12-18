@@ -212,3 +212,26 @@ export {
   bankDepositSettlementQueue,
   enqueueBankDepositSettlement,
 } from "./bankDepositSettlementQueue";
+
+// BullMQ Job Payload Schema Validation (#2657)
+export {
+  QUEUE_JOB_SCHEMAS,
+  QueueJobValidationError,
+  validateQueueJobPayload,
+  validateEnqueuePayload,
+  validatedEnqueue,
+  moveUnparseableJobToDlq,
+  consumeValidatedJob,
+  createValidatedProcessor,
+} from "./jobValidation";
+export type {
+  QueueJobType,
+  QueueJobPayloadMap,
+  QueueJobValidationIssue,
+  PayoutJobPayload,
+  WebhookJobPayload,
+  ReconciliationJobPayload,
+  NotificationJobPayload,
+  DlqTarget,
+  ConsumeValidationOptions,
+} from "./jobValidation";

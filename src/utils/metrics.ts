@@ -488,3 +488,20 @@ export const momoProviderErrorsTotal = new Counter({
   labelNames: ["provider", "error_type"],
   registers: [register],
 });
+
+// ─── Stale Transaction Watchdog Metrics (Issue #2654) ────────────────────────
+
+export const staleTransactionsResolvedTotal = new Counter({
+  name: "stale_transactions_resolved_total",
+  help: "Total number of stale transactions resolved by the stale transaction watchdog",
+  labelNames: ["provider", "outcome"],
+  registers: [register],
+});
+
+// ─── Automated Backup Verification Metrics (Issue #2655) ─────────────────────
+
+export const backupVerifyLastSuccessTimestamp = new Gauge({
+  name: "backup_verify_last_success_timestamp",
+  help: "Unix timestamp (seconds) of the last successful automated PostgreSQL backup verification",
+  registers: [register],
+});
