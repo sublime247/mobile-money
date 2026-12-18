@@ -20,6 +20,16 @@ pub struct HtlcState {
 
 const HTLC: &str = "HTLC";
 
+// ── TTL constants ─────────────────────────────────────────────────────────────
+//
+// Every entry point bumps instance TTL so active HTLC entries never expire
+// prematurely into Soroban archival storage.
+//
+// MIN_TTL_THRESHOLD : extend is a no-op when remaining TTL already exceeds this.
+// TARGET_TTL        : ledger count we restore the TTL to on each interaction.
+const MIN_TTL_THRESHOLD: u32 = 1_000;
+const TARGET_TTL: u32 = 10_000;
+
 #[contract]
 pub struct HtlcContract;
 
@@ -78,7 +88,7 @@ impl HtlcContract {
         );
 
         // Extend the TTL of the instance storage to set up state renewal rules
-        env.storage().instance().extend_ttl(1000, 10000);
+        env.storage().instance().extend_ttl(MIN_TTL_THRESHOLD, TARGET_TTL);
     }
 
     /// Claim funds by providing the preimage.
@@ -135,7 +145,7 @@ impl HtlcContract {
         state.claimed = true;
         env.storage().instance().set(&HTLC, &state);
 
-        env.storage().instance().extend_ttl(1000, 10000);
+        env.storage().instance().extend_ttl(MIN_TTL_THRESHOLD, TARGET_TTL);
     }
 
     /// Refund funds to the sender after the timelock has expired.
@@ -165,7 +175,7 @@ impl HtlcContract {
         state.refunded = true;
         env.storage().instance().set(&HTLC, &state);
 
-        env.storage().instance().extend_ttl(1000, 10000);
+        env.storage().instance().extend_ttl(MIN_TTL_THRESHOLD, TARGET_TTL);
     }
 
     /// Return current HTLC state (read-only).
@@ -175,7 +185,7 @@ impl HtlcContract {
             .instance()
             .get(&HTLC)
             .expect("not initialised");
-        env.storage().instance().extend_ttl(1000, 10000);
+        env.storage().instance().extend_ttl(MIN_TTL_THRESHOLD, TARGET_TTL);
         state
     }
 }

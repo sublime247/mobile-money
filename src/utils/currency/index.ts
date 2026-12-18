@@ -18,3 +18,28 @@ export type {
 
 // Export constants
 export { DEFAULT_CONFIG, SUPPORTED_CURRENCIES } from "./constants";
+
+// BigInt minor-unit monetary arithmetic
+export {
+  CURRENCY_SCALE,
+  scaleOf,
+  multiplierOf,
+  divideAndRound,
+  parseMoney,
+  formatMoney,
+  addMoney,
+  subtractMoney,
+  compareMoney,
+  applyFeeBps,
+  applyFeePercent,
+  convertFx,
+  splitPayout,
+  // Shorthand aliases
+  parse,
+  format,
+  feeBps,
+  fx,
+  split,
+} from "./money";
+
+export type { MoneyAmount, RoundingMode, SplitPart } from "./money";
