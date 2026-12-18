@@ -35,7 +35,7 @@ The Dockerfile uses a **3-stage build**:
 3. **`production`** — Final minimal runtime image
    * Alpine Linux base (lightweight musl libc)
    * Copies only: pruned `node_modules`, compiled `dist/`, `public/`, `package.json`
-   * Non-root user (`nodejs:nodejs`)
+   * Non-root user (`node`, uid 1000)
    * Direct `node` execution (no npm/yarn wrapper)
 
 ---
@@ -305,3 +305,22 @@ Issue #1583 is **resolved**. The production Docker image has been optimized to *
 * ✅ Non-root user and package manager removal (security hardening)
 
 All CI checks pass. The image is production-ready.
+
+---
+
+## Read-only Root Filesystem
+
+The image can run with its root filesystem mounted read-only. Give it writable
+scratch space for `/tmp` and the log directory:
+
+```bash
+docker run --read-only \
+  --tmpfs /tmp \
+  --tmpfs /app/logs:uid=1000,gid=1000 \
+  mobile-money
+```
+
+- The container runs as the `node` user (uid 1000). It previously ran as uid
+  1001, so `chown` any existing volume mounted at `/app/logs`.
+- Features that write elsewhere (local upload fallback, backups, provider session
+  files) need their own writable mount.

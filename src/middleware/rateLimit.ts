@@ -77,7 +77,7 @@ async function checkRateLimit(
 
     // Set expiry on first request in this window
     if (countNum === 1) {
-      await redisClient.pexpire(key, windowMs);
+      await redisClient.pExpire(key, windowMs);
     }
 
     const allowed = countNum <= limit;
@@ -560,8 +560,9 @@ export const cleanupRateLimitStore = () => {
   }
 };
 
-// Cleanup expired entries every 30 minutes
-setInterval(cleanupRateLimitStore, 30 * 60 * 1000);
+// Cleanup expired entries every 30 minutes. Unref'd so that importing this
+// module never keeps the process (or a Jest worker) alive on its own.
+setInterval(cleanupRateLimitStore, 30 * 60 * 1000).unref?.();
 
 /**
  * Middleware: rate limit generic API endpoints by API key (when present)

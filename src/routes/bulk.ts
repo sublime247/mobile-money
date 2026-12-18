@@ -1,3 +1,4 @@
+import { geoIpFilter } from "../middleware/geoIpFilter";
 import logger from "../utils/logger";
 import { Router, Request, Response, NextFunction } from "express";
 import { authenticateToken } from "../middleware/auth";
@@ -10,6 +11,7 @@ import { MobileMoneyService } from "../services/mobilemoney/mobileMoneyService";
 import { StellarService } from "../services/stellar/stellarService";
 import { notifyTransactionWebhook, WebhookService } from "../services/webhook";
 import { checkAccountStatusStrict } from "../middleware/checkAccountStatus";
+import { optionalIdempotency } from "../middleware/idempotency";
 import highThroughputService, {
   PaymentOptions,
 } from "../services/stellar/highThroughputService";
@@ -252,8 +254,10 @@ export const bulkRoutes = Router();
 bulkRoutes.post(
   "/",
   authenticateToken,
+  geoIpFilter,
   checkAccountStatusStrict,
   upload.single("file"),
+  optionalIdempotency,
   async (req: Request, res: Response) => {
     if (!req.file) {
       throw createError(

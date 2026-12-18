@@ -168,6 +168,61 @@ async function getAppliedVersions(): Promise<Set<string>> {
   return new Set(result.rows.map((r) => r.version));
 }
 
+/**
+ * Execute SQL statements individually outside a transaction block.
+ * Required for `CREATE INDEX CONCURRENTLY` / `DROP INDEX CONCURRENTLY`,
+ * because PostgreSQL wraps multi-statement simple queries in an implicit
+ * transaction block unless each statement is sent separately.
+ */
+async function executeStatementsIndividually(
+  client: import("pg").PoolClient,
+  sql: string,
+): Promise<void> {
+  const statements: string[] = [];
+  let current = "";
+  let inSingleQuote = false;
+  let inLineComment = false;
+
+  for (let i = 0; i < sql.length; i++) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+
+    if (inLineComment) {
+      current += ch;
+      if (ch === "\n") inLineComment = false;
+      continue;
+    }
+
+    if (!inSingleQuote && ch === "-" && next === "-") {
+      inLineComment = true;
+      current += ch;
+      continue;
+    }
+
+    if (ch === "'" && sql[i - 1] !== "\\") {
+      inSingleQuote = !inSingleQuote;
+      current += ch;
+      continue;
+    }
+
+    if (!inSingleQuote && ch === ";") {
+      const trimmed = current.trim();
+      if (trimmed) statements.push(trimmed);
+      current = "";
+      continue;
+    }
+
+    current += ch;
+  }
+
+  const tail = current.trim();
+  if (tail) statements.push(tail);
+
+  for (const stmt of statements) {
+    await client.query(stmt);
+  }
+}
+
 async function migrateUp(): Promise<void> {
   await ensureMigrationsTable();
 
@@ -185,18 +240,29 @@ async function migrateUp(): Promise<void> {
     const sql = fs.readFileSync(migration.upPath, "utf-8");
     console.log(`Applying migration ${migration.version}: ${migration.name}`);
 
+    const hasConcurrentIndex = /CREATE\s+INDEX\s+CONCURRENTLY|DROP\s+INDEX\s+CONCURRENTLY/i.test(sql);
     const client = await pool.connect();
     try {
-      await client.query("BEGIN");
-      await client.query(sql);
-      await client.query(
-        "INSERT INTO schema_migrations (version) VALUES ($1)",
-        [migration.version],
-      );
-      await client.query("COMMIT");
+      if (hasConcurrentIndex) {
+        await executeStatementsIndividually(client, sql);
+        await client.query(
+          "INSERT INTO schema_migrations (version) VALUES ($1)",
+          [migration.version],
+        );
+      } else {
+        await client.query("BEGIN");
+        await client.query(sql);
+        await client.query(
+          "INSERT INTO schema_migrations (version) VALUES ($1)",
+          [migration.version],
+        );
+        await client.query("COMMIT");
+      }
       console.log(`  Applied: ${migration.name}`);
     } catch (err) {
-      await client.query("ROLLBACK");
+      if (!hasConcurrentIndex) {
+        await client.query("ROLLBACK");
+      }
       printError(`  Failed to apply ${migration.name}:`, err);
       throw err;
     } finally {
@@ -207,52 +273,67 @@ async function migrateUp(): Promise<void> {
   console.log(`Migration complete. Applied ${pending.length} migration(s).`);
 }
 
-async function migrateDown(): Promise<void> {
+async function migrateDown(options?: { all?: boolean; count?: number }): Promise<void> {
   await ensureMigrationsTable();
   const all = discoverMigrations();
   await normalizeLegacyAppliedVersions(all);
 
+  const queryLimit = options?.all
+    ? ""
+    : `LIMIT ${options?.count && options.count > 0 ? options.count : 1}`;
   const result = await pool.query<{ version: string }>(
-    "SELECT version FROM schema_migrations ORDER BY applied_at DESC LIMIT 1",
+    `SELECT version FROM schema_migrations ORDER BY applied_at DESC ${queryLimit}`,
   );
   if (result.rows.length === 0) {
     console.log("No migrations to roll back.");
     return;
   }
 
-  const lastVersion = result.rows[0].version;
-  const migration = all.find((m) => m.version === lastVersion);
+  for (const row of result.rows) {
+    const lastVersion = row.version;
+    const migration = all.find((m) => m.version === lastVersion);
 
-  if (!migration) {
-    printError(`Could not find migration file for version: ${lastVersion}`);
-    process.exit(1);
-  }
+    if (!migration) {
+      printError(`Could not find migration file for version: ${lastVersion}`);
+      process.exit(1);
+    }
 
-  if (!migration.downPath) {
-    printError(
-      `No rollback file found for ${migration.name}. Expected: ${migration.version}_*.down.sql`,
-    );
-    process.exit(1);
-  }
+    if (!migration.downPath) {
+      printError(
+        `No rollback file found for ${migration.name}. Expected: ${migration.version}_*.down.sql`,
+      );
+      process.exit(1);
+    }
 
-  const sql = fs.readFileSync(migration.downPath, "utf-8");
-  console.log(`Rolling back migration ${migration.version}: ${migration.name}`);
+    const sql = fs.readFileSync(migration.downPath, "utf-8");
+    console.log(`Rolling back migration ${migration.version}: ${migration.name}`);
 
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    await client.query(sql);
-    await client.query("DELETE FROM schema_migrations WHERE version = $1", [
-      migration.version,
-    ]);
-    await client.query("COMMIT");
-    console.log(`  Rolled back: ${migration.name}`);
-  } catch (err) {
-    await client.query("ROLLBACK");
-    printError(`  Failed to roll back ${migration.name}:`, err);
-    throw err;
-  } finally {
-    client.release();
+    const hasConcurrentIndex = /CREATE\s+INDEX\s+CONCURRENTLY|DROP\s+INDEX\s+CONCURRENTLY/i.test(sql);
+    const client = await pool.connect();
+    try {
+      if (hasConcurrentIndex) {
+        await executeStatementsIndividually(client, sql);
+        await client.query("DELETE FROM schema_migrations WHERE version = $1", [
+          migration.version,
+        ]);
+      } else {
+        await client.query("BEGIN");
+        await client.query(sql);
+        await client.query("DELETE FROM schema_migrations WHERE version = $1", [
+          migration.version,
+        ]);
+        await client.query("COMMIT");
+      }
+      console.log(`  Rolled back: ${migration.name}`);
+    } catch (err) {
+      if (!hasConcurrentIndex) {
+        await client.query("ROLLBACK");
+      }
+      printError(`  Failed to roll back ${migration.name}:`, err);
+      throw err;
+    } finally {
+      client.release();
+    }
   }
 }
 
@@ -273,19 +354,30 @@ async function migrateDryRun(): Promise<void> {
 
   for (const migration of pending) {
     const sql = fs.readFileSync(migration.upPath, "utf-8");
+    const hasConcurrentIndex = /CREATE\s+INDEX\s+CONCURRENTLY|DROP\s+INDEX\s+CONCURRENTLY/i.test(sql);
     const client = await pool.connect();
     try {
-      await client.query("BEGIN");
-      await client.query(sql);
-      await client.query(
-        "INSERT INTO schema_migrations (version) VALUES ($1)",
-        [migration.version],
-      );
-      await client.query("COMMIT");
+      if (hasConcurrentIndex) {
+        await executeStatementsIndividually(client, sql);
+        await client.query(
+          "INSERT INTO schema_migrations (version) VALUES ($1)",
+          [migration.version],
+        );
+      } else {
+        await client.query("BEGIN");
+        await client.query(sql);
+        await client.query(
+          "INSERT INTO schema_migrations (version) VALUES ($1)",
+          [migration.version],
+        );
+        await client.query("COMMIT");
+      }
       appliedInDryRun.push(migration);
       console.log(`  [VALID] ${migration.name}`);
     } catch (err) {
-      await client.query("ROLLBACK");
+      if (!hasConcurrentIndex) {
+        await client.query("ROLLBACK");
+      }
       printError(`  [INVALID] ${migration.name}:`, err);
       errors++;
       client.release();
@@ -301,15 +393,26 @@ async function migrateDryRun(): Promise<void> {
       const client = await pool.connect();
       try {
         const sql = fs.readFileSync(migration.downPath, "utf-8");
-        await client.query("BEGIN");
-        await client.query(sql);
-        await client.query(
-          "DELETE FROM schema_migrations WHERE version = $1",
-          [migration.version],
-        );
-        await client.query("COMMIT");
+        const hasConcurrentIndex = /CREATE\s+INDEX\s+CONCURRENTLY|DROP\s+INDEX\s+CONCURRENTLY/i.test(sql);
+        if (hasConcurrentIndex) {
+          await client.query(sql);
+          await client.query(
+            "DELETE FROM schema_migrations WHERE version = $1",
+            [migration.version],
+          );
+        } else {
+          await client.query("BEGIN");
+          await client.query(sql);
+          await client.query(
+            "DELETE FROM schema_migrations WHERE version = $1",
+            [migration.version],
+          );
+          await client.query("COMMIT");
+        }
       } catch (_) {
-        await client.query("ROLLBACK");
+        if (!/CREATE\s+INDEX\s+CONCURRENTLY|DROP\s+INDEX\s+CONCURRENTLY/i.test(fs.readFileSync(migration.downPath, "utf-8"))) {
+          await client.query("ROLLBACK");
+        }
       } finally {
         client.release();
       }
@@ -356,9 +459,16 @@ const command = process.argv[2];
       case "up":
         await migrateUp();
         break;
-      case "down":
-        await migrateDown();
+      case "down": {
+        const isAll =
+          process.argv.includes("--all") || process.argv.includes("all");
+        const countArg =
+          process.argv[3] && !isNaN(Number(process.argv[3]))
+            ? Number(process.argv[3])
+            : undefined;
+        await migrateDown({ all: isAll, count: countArg });
         break;
+      }
       case "status":
         await migrateStatus();
         break;
@@ -367,7 +477,7 @@ const command = process.argv[2];
         break;
       default:
         printError(
-          `Unknown command: ${command ?? "(none)"}.\nUsage: migrate <up|down|status|dry-run>`,
+          `Unknown command: ${command ?? "(none)"}.\nUsage: migrate <up|down [--all]|status|dry-run>`,
         );
         process.exit(1);
     }

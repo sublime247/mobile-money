@@ -105,7 +105,7 @@ defer bufferPool.Put(buf)
 Check real-time memory statistics:
 
 ```bash
-curl http://localhost:3002/metrics
+curl http://localhost:3002/debug/memory
 ```
 
 Returns:
@@ -212,7 +212,7 @@ Monitor metrics during load:
 ```bash
 # In another terminal
 while true; do
-  curl -s http://localhost:3002/metrics | jq .memory.num_gc
+  curl -s http://localhost:3002/debug/memory | jq .memory.num_gc
   sleep 1
 done
 ```
@@ -228,7 +228,7 @@ docker run --rm -it --network mobile-money_default \
   loadimpact/k6 run - <benchmark/k6-bench.js
 
 # Monitor metrics
-curl http://localhost:3002/metrics | jq
+curl http://localhost:3002/debug/memory | jq
 ```
 
 ## Expected Results
@@ -310,7 +310,7 @@ return &CallbackPayload{
 curl http://localhost:3002/pprof?profile=goroutine | wc -l
 
 # Check for unbounded queues
-curl http://localhost:3002/metrics | jq .goroutines
+curl http://localhost:3002/debug/memory | jq .goroutines
 ```
 
 ### Issue: GC pause times not improving

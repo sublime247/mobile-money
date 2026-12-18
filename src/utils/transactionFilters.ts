@@ -9,6 +9,7 @@ export enum TransactionStatus {
   Failed = "failed",
   Cancelled = "cancelled",
   Review = "review",
+  PendingReview = "pending_review",
   Dispute = "dispute",
   Reversed = "reversed",
   ClawedBack = "clawed_back",
@@ -52,6 +53,13 @@ export const parseStatusFilter = (
 ): TransactionStatus[] => {
   if (!statusParam) {
     return [];
+  }
+
+  // Express yields arrays/objects for repeated or nested query parameters.
+  if (typeof statusParam !== "string") {
+    throw new Error(
+      "Invalid status parameter: expected a comma-separated string",
+    );
   }
 
   const statuses = statusParam

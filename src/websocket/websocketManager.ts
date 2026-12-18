@@ -1,23 +1,35 @@
+import { randomUUID } from "node:crypto";
 import logger from "../utils/logger";
 import { WebSocketServer, WebSocket } from "ws";
 import { IncomingMessage, Server } from "http";
 import { createClient, RedisClientType } from "redis";
 import { verifyToken } from "../auth/jwt";
 import { TransactionModel, type Transaction } from "../models/transaction";
+import {
+  logWebSocketDispatch,
+  parseSubscriptionCorrelationId,
+  serializeTransactionUpdate,
+  type WebSocketMessage,
+} from "./eventEmitter";
+import {
+  WS_CLOSE_TOKEN_EXPIRED,
+  WS_CLOSE_UNAUTHORIZED_TOPIC,
+  authorizeTransactionTopic,
+  buildTransactionTopic,
+  scheduleTokenExpiry,
+} from "./topicAuthorizer";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
-export interface WebSocketMessage {
-  type: string;
-  data: unknown;
-}
+export type { WebSocketMessage } from "./eventEmitter";
 
 export interface TransactionUpdatePayload {
   id: string;
   status: string;
   userId?: string | null;
+  correlationId?: string | null;
   [key: string]: unknown;
 }
 
@@ -35,6 +47,7 @@ interface AuthenticatedWebSocket extends WebSocket {
   userId?: string;
   subscriptions: Set<string>;
   missedPings: number; // tracks consecutive missed pongs
+  expiryTimer?: ReturnType<typeof setTimeout> | null; // closes the socket at JWT exp
 }
 
 // ---------------------------------------------------------------------------
@@ -126,12 +139,18 @@ export class WebSocketManager {
         }
 
         client.userId = candidateUserId;
+
+        // Disconnect when the token expires so a stale session cannot keep streaming.
+        client.expiryTimer = scheduleTokenExpiry(decoded.exp, () => {
+          console.log(`WebSocket token expired, closing client: ${candidateUserId}`);
+          client.close(WS_CLOSE_TOKEN_EXPIRED, "Token expired");
+        });
       } catch {
         client.close(1008, "Invalid or expired token");
         return;
       }
 
-      const clientId = `${client.userId}::${Date.now()}`;
+      const clientId = `${client.userId}::${randomUUID()}`;
       this.clients.set(clientId, client);
       this.joinUserRoom(client.userId, clientId);
 
@@ -194,13 +213,51 @@ export class WebSocketManager {
       return;
     }
 
-    switch (message.type) {
+    switch (message?.type) {
       case "subscribe": {
-        const payload = message.data as { transactionId: string };
-        if (!payload?.transactionId) break;
+        const payload = message.data as { transactionId: string; correlation_id?: string };
+        if (typeof payload?.transactionId !== "string" || !payload.transactionId) break;
+        const suppliedId = message.correlation_id === undefined
+          ? payload.correlation_id
+          : message.correlation_id;
+        const correlationId = parseSubscriptionCorrelationId(suppliedId);
+        if (suppliedId !== undefined && !correlationId) {
+          this.sendToClient(client, {
+            type: "error",
+            data: { message: "Invalid correlation_id" },
+          });
+          break;
+        }
+        // Scoped authorization: the caller must own the transaction behind transaction:{id}.
+        const topic = buildTransactionTopic(payload.transactionId);
+        const authorization = await authorizeTransactionTopic({
+          topic,
+          userId: client.userId ?? "",
+          findOwnedTransaction: (transactionId, userId) =>
+            this.transactionModel.findById(transactionId, userId),
+        });
+        if (authorization.allowed === false) {
+          logger.warn(
+            { clientId, topic, reason: authorization.reason },
+            "WebSocket subscription rejected by topic authorizer",
+          );
+          this.sendToClient(client, {
+            type: "error",
+            correlation_id: correlationId ?? null,
+            data: {
+              message: "Subscription not authorized for this topic",
+              code: authorization.reason,
+              topic,
+            },
+          });
+          client.close(WS_CLOSE_UNAUTHORIZED_TOPIC, "Unauthorized topic");
+          break;
+        }
+
         this.subscribe(clientId, payload.transactionId);
         this.sendToClient(client, {
           type: "subscribe.ack",
+          correlation_id: correlationId,
           data: { transactionId: payload.transactionId },
         });
         break;
@@ -223,7 +280,7 @@ export class WebSocketManager {
       default:
         this.sendToClient(client, {
           type: "error",
-          data: { message: `Unknown message type: ${message.type}` },
+          data: { message: `Unknown message type: ${message?.type}` },
         });
     }
   }
@@ -283,10 +340,7 @@ export class WebSocketManager {
   async broadcastTransactionUpdate(
     payload: TransactionUpdatePayload,
   ): Promise<void> {
-    const message: WebSocketMessage = {
-      type: "transaction.updated",
-      data: { transactionId: payload.id },
-    };
+    const message = serializeTransactionUpdate(payload.id, payload.correlationId);
 
     // Publish to Redis for inter-process distribution
     if (this.redisPub) {
@@ -387,6 +441,7 @@ export class WebSocketManager {
   private sendToClient(client: WebSocket, message: WebSocketMessage): void {
     if (client.readyState === WebSocket.OPEN) {
       client.send(JSON.stringify(message));
+      logWebSocketDispatch(message);
     }
   }
 
@@ -410,6 +465,8 @@ export class WebSocketManager {
     for (const transactionId of client.subscriptions) {
       this.subscriptions.get(transactionId)?.delete(clientId);
     }
+    if (client.expiryTimer) clearTimeout(client.expiryTimer);
+    client.expiryTimer = null;
     this.leaveUserRoom(client.userId, clientId);
     this.clients.delete(clientId);
     console.log(`WebSocket client disconnected: ${clientId}`);

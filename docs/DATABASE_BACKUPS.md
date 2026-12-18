@@ -397,3 +397,17 @@ aws s3api list-objects-v2 \
 - [AWS S3 Lifecycle Configuration](https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-lifecycle-mgmt.html)
 - [NIST SP 800-38D: GCM Mode](https://nvlpubs.nist.gov/nistpubs/Legacy/SP/nistspecialpublication800-38d.pdf)
 - [OWASP: Encryption Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Encryption_Cheat_Sheet.html)
+
+## Staging Restores With Scrubbed Data
+
+```bash
+PROD_DB_URL=... STAGING_DB_URL=... bash scripts/scrub-db.sh
+```
+
+The script copies production into a temporary local database, scrubs it, pushes
+the result to staging and drops the temporary copy, also when a step fails.
+
+- It refuses to run when `ENVIRONMENT=production`, or when both URLs are equal.
+- Emails, phone numbers and national IDs are replaced, two-factor secrets are
+  cleared and `api_keys` rows are deleted. Ids, amounts and statuses are kept.
+- Set `SCRUB_SALT` to get the same fake values on every run.

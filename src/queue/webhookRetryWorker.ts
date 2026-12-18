@@ -1,10 +1,14 @@
 import { Worker, Job } from "bullmq";
+import { trace } from "@opentelemetry/api";
 import { webhookRetryQueue, WebhookRetryJobData } from "./webhookRetryQueue";
 import { WebhookService, WebhookEvent } from "../services/webhook";
 import { TransactionModel } from "../models/transaction";
 import logger from "../utils/logger";
 import { queueOptions, getWebhookRetryWorkerConcurrency } from "./config";
 import { capturePersistentFailure } from "./dlq";
+import { notifyDlqRetryLimitExceeded } from "./dlqNotifier";
+import { webhookWorkerSettings } from "./webhookQueue";
+import { withJobTrace } from "./jobTracing";
 
 let webhookRetryWorker: Worker<WebhookRetryJobData> | null = null;
 
@@ -19,77 +23,96 @@ export function startWebhookRetryWorker(): void {
   webhookRetryWorker = new Worker<WebhookRetryJobData>(
     "webhook-callback-retries",
     async (job: Job<WebhookRetryJobData>) => {
-      const {
-        webhookId,
-        userId,
-        url,
-        secret,
-        eventType,
-        payload,
-        useFlatPayload,
-      } = job.data;
+      // Continues the trace of whatever enqueued the retry.
+      await withJobTrace(
+        "queue.webhook.retry",
+        job.data,
+        async () => {
+          const {
+            webhookId,
+            userId,
+            url,
+            secret,
+            eventType,
+            payload,
+            useFlatPayload,
+          } = job.data;
 
-      logger.info(
-        { webhookId, eventType, attempt: job.attemptsMade },
-        "Processing webhook retry job",
-      );
-
-      try {
-        const transaction = await transactionModel.findById(webhookId);
-        if (!transaction) {
-          logger.warn(
-            { webhookId },
-            "Webhook retry: transaction not found, skipping",
-          );
-          return;
-        }
-
-        const retryService = new WebhookService({
-          webhookUrl: url,
-          webhookSecret: secret,
-          maxAttempts: 1,
-          baseDelayMs: 0,
-        });
-
-        const result = useFlatPayload
-          ? await retryService.sendFlatTransactionEvent(
-              eventType as WebhookEvent,
-              transaction,
-            )
-          : await retryService.sendTransactionEvent(
-              eventType as WebhookEvent,
-              transaction,
-            );
-
-        if (result.status === "delivered") {
           logger.info(
-            { webhookId, eventType, statusCode: result.statusCode },
-            "Webhook retry delivered successfully",
+            { webhookId, eventType, attempt: job.attemptsMade },
+            "Processing webhook retry job",
           );
-        } else {
-          logger.warn(
-            {
-              webhookId,
-              eventType,
-              status: result.status,
-              statusCode: result.statusCode,
-              error: result.lastError,
-            },
-            "Webhook retry failed after processing",
-          );
-          throw new Error(result.lastError || "Webhook delivery failed");
-        }
-      } catch (error) {
-        logger.error(
-          { webhookId, eventType, error },
-          "Webhook retry job failed",
-        );
-        throw error;
-      }
+
+          try {
+            const transaction = await transactionModel.findById(webhookId);
+            if (!transaction) {
+              logger.warn(
+                { webhookId },
+                "Webhook retry: transaction not found, skipping",
+              );
+              return;
+            }
+
+            // Provider name only: nothing that identifies the customer.
+            trace
+              .getActiveSpan()
+              ?.setAttribute("provider", String(transaction.provider ?? "unknown"));
+
+            const retryService = new WebhookService({
+              webhookUrl: url,
+              webhookSecret: secret,
+              maxAttempts: 1,
+              baseDelayMs: 0,
+            });
+
+            const result = useFlatPayload
+              ? await retryService.sendFlatTransactionEvent(
+                  eventType as WebhookEvent,
+                  transaction,
+                )
+              : await retryService.sendTransactionEvent(
+                  eventType as WebhookEvent,
+                  transaction,
+                );
+
+            if (result.status === "delivered") {
+              logger.info(
+                { webhookId, eventType, statusCode: result.statusCode },
+                "Webhook retry delivered successfully",
+              );
+            } else {
+              logger.warn(
+                {
+                  webhookId,
+                  eventType,
+                  status: result.status,
+                  statusCode: result.statusCode,
+                  error: result.lastError,
+                },
+                "Webhook retry failed after processing",
+              );
+              throw new Error(result.lastError || "Webhook delivery failed");
+            }
+          } catch (error) {
+            logger.error(
+              { webhookId, eventType, error },
+              "Webhook retry job failed",
+            );
+            throw error;
+          }
+        },
+        {
+          "messaging.system": "bullmq",
+          "job.attempt": job.attemptsMade + 1,
+          "transaction.id": job.data.webhookId,
+        },
+      );
     },
     {
       ...queueOptions,
       concurrency: getWebhookRetryWorkerConcurrency(),
+      // Full-jitter exponential backoff for retries (#2563).
+      settings: webhookWorkerSettings(),
     },
   );
 
@@ -104,8 +127,8 @@ export function startWebhookRetryWorker(): void {
     );
 
     if (job) {
-      // No-ops until attemptsMade reaches the job's configured max (5 by
-      // default via WEBHOOK_RETRY_MAX_ATTEMPTS), at which point the
+      // No-ops until attemptsMade reaches the job's configured max (8
+      // by default via WEBHOOK_RETRY_MAX_ATTEMPTS), at which point the
       // exhausted job is moved to the dead-letter queue for inspection.
       capturePersistentFailure(job).catch((dlqError) =>
         logger.error(
@@ -113,6 +136,10 @@ export function startWebhookRetryWorker(): void {
           "[DLQ] Failed to capture exhausted webhook retry job",
         ),
       );
+
+      notifyDlqRetryLimitExceeded(job, error, {
+        queueName: "webhook-callback-retries",
+      });
     }
   });
 

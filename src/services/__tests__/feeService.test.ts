@@ -80,6 +80,19 @@ describe("FeeService Unit Tests", () => {
     });
   });
 
+  describe("calculateFee boundaries", () => {
+    it.each([
+      [40, 1.0, 41.0],
+      [60, 1.5, 61.5],
+      [1960, 49.0, 2009.0],
+      [2000, 50.0, 2050.0],
+    ])("charges %p with a fee of %p", async (amount, fee, total) => {
+      (layeredCache.get as jest.Mock).mockResolvedValue(mockConfig);
+
+      await expect(service.calculateFee(amount)).resolves.toMatchObject({ fee, total });
+    });
+  });
+
   describe("getActiveConfiguration", () => {
     it("should return cached configuration if available", async () => {
       (layeredCache.get as jest.Mock).mockResolvedValue(mockConfig);

@@ -10,6 +10,14 @@ import { travelRuleService, TravelRuleRecord } from "../compliance/travelRule";
 import { createError } from "../middleware/errorHandler";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { travelRuleCheckHandler } from "../controllers/complianceController";
+import {
+  buildIVMS101FromRecord,
+  buildIVMS101Payload,
+} from "../compliance/ivms101.js";
+import {
+  serializeIVMS101Payload,
+  validateIVMS101Payload,
+} from "../compliance/ivms101Validator.js";
 
 export const travelRuleRoutes = Router();
 
@@ -55,6 +63,49 @@ function serializeRecord(r: TravelRuleRecord) {
     exportedAt: r.exportedAt?.toISOString() ?? null,
     exportedBy: r.exportedBy ?? null,
   };
+}
+
+function setStructuredAddress(
+  person: { geographicAddress?: unknown },
+  addressInput: unknown,
+): void {
+  if (
+    !addressInput ||
+    typeof addressInput !== "object" ||
+    Array.isArray(addressInput)
+  ) {
+    return;
+  }
+
+  const address = addressInput as Record<string, unknown>;
+  const structuredAddress: Record<string, unknown> = {
+    addressType: address.addressType || "GEOG",
+    country: address.country,
+  };
+  const addressFields: Array<[string, string]> = [
+    ["street", "streetName"],
+    ["streetName", "streetName"],
+    ["buildingNumber", "buildingNumber"],
+    ["buildingName", "buildingName"],
+    ["department", "department"],
+    ["subDepartment", "subDepartment"],
+    ["floor", "floor"],
+    ["postBox", "postBox"],
+    ["room", "room"],
+    ["townName", "townName"],
+    ["city", "townName"],
+    ["postCode", "postCode"],
+    ["townLocationName", "townLocationName"],
+    ["districtName", "districtName"],
+    ["countrySubDivision", "countrySubDivision"],
+  ];
+
+  for (const [source, target] of addressFields) {
+    if (address[source] !== undefined)
+      structuredAddress[target] = address[source];
+  }
+
+  Object.assign(person, { geographicAddress: [structuredAddress] });
 }
 
 /**
@@ -197,6 +248,92 @@ travelRuleRoutes.get(
  * GET /api/v1/compliance/travel-rule/:transactionId
  * Fetch a single Travel Rule record by transaction ID.
  */
+travelRuleRoutes.post(
+  "/ivms101",
+  requireAuth,
+  async (req: Request, res: Response) => {
+    try {
+      const { isTravelRuleRequired } = await import("../compliance/ivms101");
+
+      const {
+        originatorName,
+        originatorAccount,
+        originatorAddress,
+        originatorDob,
+        originatorIdNumber,
+        beneficiaryName,
+        beneficiaryAccount,
+        beneficiaryAddress,
+        originatingVaspName,
+        beneficiaryVaspName,
+        amount,
+      } = req.body ?? {};
+
+      if (!originatorName || !originatorAccount || !beneficiaryName || !beneficiaryAccount) {
+        return res.status(400).json({ error: "Missing required originator or beneficiary details" });
+      }
+
+      const required = isTravelRuleRequired(Number(amount) || 0);
+      const payload = buildIVMS101Payload(
+        {
+          name: originatorName,
+          account: originatorAccount,
+          address:
+            typeof originatorAddress === "string"
+              ? originatorAddress
+              : undefined,
+          dob: originatorDob,
+          idNumber: originatorIdNumber,
+        },
+        {
+          name: beneficiaryName,
+          account: beneficiaryAccount,
+          address:
+            typeof beneficiaryAddress === "string"
+              ? beneficiaryAddress
+              : undefined,
+        },
+        {
+          originatingVasp: originatingVaspName,
+          beneficiaryVasp: beneficiaryVaspName,
+          strict: false,
+        },
+      );
+
+      setStructuredAddress(
+        payload.originator.originatorPersons[0].naturalPerson,
+        originatorAddress,
+      );
+      setStructuredAddress(
+        payload.beneficiary.beneficiaryPersons[0].naturalPerson,
+        beneficiaryAddress,
+      );
+
+      const validation = validateIVMS101Payload(payload);
+      if (!validation.valid) {
+        return res.status(422).json({
+          error: "IVMS 101 validation failed",
+          details: validation.errors,
+        });
+      }
+
+      return res.status(200).json({
+        travelRuleRequired: required,
+        ivms101: JSON.parse(serializeIVMS101Payload(payload)),
+      });
+    } catch {
+      logger.error("[travel-rule] IVMS 101 request could not be processed");
+      return res
+        .status(400)
+        .json({ error: "Failed to generate IVMS 101 payload" });
+    }
+  },
+);
+
+/**
+ * GET /api/v1/compliance/travel-rule/:transactionId
+ * Fetch a single Travel Rule record by transaction ID.
+ */
 travelRuleRoutes.get(
   "/:transactionId",
   requireAuth,
@@ -220,6 +357,48 @@ travelRuleRoutes.get(
       );
       throw createError(ERROR_CODES.INTERNAL_ERROR, "Lookup failed", {
         error: "Lookup failed",
+      });
+    }
+  },
+);
+
+/**
+ * GET /api/v1/compliance/travel-rule/:transactionId/ivms101
+ *
+ * Returns the IVMS 101 JSON payload for the Travel Rule record associated
+ * with a transaction.  Useful for interVASP message exchange.
+ */
+travelRuleRoutes.get(
+  "/:transactionId/ivms101",
+  requireAuth,
+  async (req: Request, res: Response) => {
+    if (!requireAdmin(req, res)) return;
+
+    try {
+      const record = await travelRuleService.findByTransactionId(
+        req.params.transactionId,
+      );
+
+      if (!record) {
+        return res
+          .status(404)
+          .json({ error: "No Travel Rule record for this transaction" });
+      }
+
+      const payload = buildIVMS101FromRecord(record, { strict: false });
+      const validation = validateIVMS101Payload(payload);
+      if (!validation.valid) {
+        return res.status(422).json({
+          error: "IVMS 101 validation failed",
+          details: validation.errors,
+        });
+      }
+
+      res.type("application/json").send(serializeIVMS101Payload(payload));
+    } catch {
+      logger.error("[travel-rule] IVMS 101 export could not be processed");
+      throw createError(ERROR_CODES.INTERNAL_ERROR, "IVMS 101 generation failed", {
+        error: "IVMS 101 generation failed",
       });
     }
   },

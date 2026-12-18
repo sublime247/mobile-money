@@ -22,6 +22,8 @@ import "./schemas/sep30";
 
 // ── Path registrations ────────────────────────────────────────────────────────
 import "./paths/auth";
+import "./paths/accounting";
+import "./paths/sandbox";
 import "./paths/transactions";
 import "./paths/vaults";
 import "./paths/contacts";
@@ -31,6 +33,7 @@ import "./paths/htlc";
 import "./paths/prices";
 import "./paths/sep38";
 import "./paths/sep30";
+import "./paths/moov";
 
 import { OpenApiGeneratorV3 } from "@asteasolutions/zod-to-openapi";
 import { registry } from "./registry";

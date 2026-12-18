@@ -7,6 +7,9 @@ import {
 import { SAMPLE_WEBHOOK_PAYLOAD } from "../routes/webhooks";
 import { WebhookCacheInvalidation } from "./cacheAside";
 import { signWebhookPayload } from "../crypto/webhookSigning";
+import { validateWebhookUrl, SsrfBlockedError } from "../security/ssrf";
+import { createWebhookSignature } from "../utils/webhookSigner";
+import { context, propagation } from "@opentelemetry/api";
 
 const model = new MerchantWebhookModel();
 
@@ -17,6 +20,8 @@ interface DeliveryResult {
   httpStatus?: number;
   responseBody?: string;
   errorMessage?: string;
+  /** Set for failures that retrying can never fix (e.g. SSRF rejections). */
+  permanent?: boolean;
   durationMs: number;
 }
 
@@ -43,6 +48,7 @@ function signPayload(payload: string, secret: string): string {
 }
 
 function isTransientFailure(result: DeliveryResult): boolean {
+  if (result.permanent) return false;
   if (result.httpStatus === undefined) return true;
   return (
     result.httpStatus === 408 ||
@@ -54,6 +60,9 @@ function isTransientFailure(result: DeliveryResult): boolean {
 /**
  * Deliver a single webhook payload to the given URL.
  * Returns a structured result regardless of success/failure.
+ * The destination is re-validated immediately before the request so a URL
+ * that was safe at registration time (or that predates this guard) can never
+ * be used to reach a private address.
  */
 async function deliver(
   url: string,
@@ -61,9 +70,20 @@ async function deliver(
   payload: Record<string, unknown>,
   fetchImpl: typeof fetch = fetch,
 ): Promise<DeliveryResult> {
+  const start = Date.now();
+  try {
+    await validateWebhookUrl(url);
+  } catch (err: unknown) {
+    const errorMessage =
+      err instanceof SsrfBlockedError ? err.message : String(err);
+    return { status: "failed", errorMessage, permanent: true, durationMs: 0 };
+  }
+
   const body = JSON.stringify(payload);
   const signature = signPayload(body, secret);
-  const start = Date.now();
+  const momoHeaders = createWebhookSignature(body, secret);
+  const traceCarrier: Record<string, string> = {};
+  propagation.inject(context.active(), traceCarrier);
 
   try {
     const controller = new AbortController();
@@ -76,6 +96,8 @@ async function deliver(
         headers: {
           "Content-Type": "application/json",
           "X-Webhook-Signature": signature,
+          ...momoHeaders,
+          ...traceCarrier,
           "User-Agent": "MobileMoney-Webhook/1.0",
         },
         body,
@@ -129,14 +151,17 @@ export class MerchantWebhookService {
     this.fetchImpl = fetchImpl;
     this.maxAttempts = Math.max(
       1,
-      options.maxAttempts ?? Number(process.env.WEBHOOK_RETRY_MAX_ATTEMPTS ?? 3),
+      options.maxAttempts ??
+        Number(process.env.WEBHOOK_RETRY_MAX_ATTEMPTS ?? 3),
     );
     this.baseDelayMs = Math.max(
       0,
-      options.baseDelayMs ?? Number(process.env.WEBHOOK_RETRY_BASE_DELAY_MS ?? 500),
+      options.baseDelayMs ??
+        Number(process.env.WEBHOOK_RETRY_BASE_DELAY_MS ?? 500),
     );
     this.sleep =
-      options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+      options.sleep ??
+      ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.logger = options.logger ?? console;
   }
 

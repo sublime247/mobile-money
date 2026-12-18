@@ -6,6 +6,21 @@ import { v4 as uuidv4 } from "uuid";
 import { getStellarServer, getNetworkPassphrase } from "../config/stellar";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
+import {
+  assertClientDomainAuthorized,
+  verifyClientDomain,
+  parseStellarTomlAccounts,
+  lookupClientDomainDnsTxt,
+  clearClientDomainVerifierCache,
+} from "./clientDomainVerifier";
+
+export {
+  assertClientDomainAuthorized,
+  verifyClientDomain,
+  parseStellarTomlAccounts,
+  lookupClientDomainDnsTxt,
+  clearClientDomainVerifierCache,
+};
 
 /**
  * SEP-10: Stellar Authentication
@@ -63,6 +78,11 @@ export interface Sep10Config {
   challengeExpiresIn: number;
   jwtExpiresIn: string;
   homeDomain: string;
+  /**
+   * Extra home domains this server issues tokens for, besides `homeDomain`.
+   * A challenge request naming any other `home_domain` is rejected.
+   */
+  additionalHomeDomains?: string[];
 }
 
 export function getSep10Config(): Sep10Config {
@@ -96,7 +116,210 @@ export function getSep10Config(): Sep10Config {
     challengeExpiresIn: 900, // 15 minutes
     jwtExpiresIn: "1h",
     homeDomain: process.env.STELLAR_HOME_DOMAIN || "api.mobilemoney.com",
+    additionalHomeDomains: (process.env.STELLAR_ADDITIONAL_HOME_DOMAINS || "")
+      .split(",")
+      .map((d) => d.trim().toLowerCase())
+      .filter(Boolean),
   };
+}
+
+/**
+ * Read raw signature bytes from a decorated signature.
+ * SDK 17's XDR `Signature` stringifies to hex; `.value` is the raw bytes.
+ */
+function readDecoratedSignature(
+  sig: StellarSdk.xdr.DecoratedSignature,
+): Buffer {
+  const signature = sig.signature as unknown;
+
+  if (typeof signature === "function") {
+    const raw = (signature as () => unknown).call(sig);
+    if (Buffer.isBuffer(raw) || raw instanceof Uint8Array) {
+      return Buffer.from(raw);
+    }
+  }
+
+  const rendered =
+    signature && typeof (signature as { toString?: () => string }).toString === "function"
+      ? String(signature)
+      : "";
+  if (/^[0-9a-f]+$/i.test(rendered) && rendered.length % 2 === 0) {
+    return Buffer.from(rendered, "hex");
+  }
+
+  const value = (signature as { value?: Uint8Array } | null)?.value;
+  if (value && (Buffer.isBuffer(value) || value instanceof Uint8Array)) {
+    return Buffer.from(value);
+  }
+
+  throw new Error("Unreadable signature");
+}
+
+// ============================================================================
+// Client attribution (client_domain) verification
+// ============================================================================
+
+const clientDomainCache = new Map<
+  string,
+  { signingKey: string; fetchedAt: number }
+>();
+const CACHE_TTL_MS = 15 * 60 * 1000;
+const STELLAR_TOML_FETCH_TIMEOUT_MS = 5000;
+/** SEP-1 caps stellar.toml at 100KB. */
+const STELLAR_TOML_MAX_BYTES = 100 * 1024;
+
+const DOMAIN_LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?";
+const CLIENT_DOMAIN_PATTERN = new RegExp(
+  `^(?:${DOMAIN_LABEL}\\.)+[a-z]{2,63}$`,
+);
+const LOCAL_DOMAIN_PATTERN = /^(?:localhost|127\.0\.0\.1)(?::\d{1,5})?$/;
+
+/** Clear the stellar.toml signing-key cache (used by tests). */
+export function clearClientDomainCache(): void {
+  clientDomainCache.clear();
+  clearClientDomainVerifierCache();
+}
+
+function isLocalDomain(domain: string): boolean {
+  return LOCAL_DOMAIN_PATTERN.test(domain);
+}
+
+/**
+ * Parse and normalise the `client_domain` challenge parameter.
+ *
+ * SEP-10 defines it as a bare domain: schemes, paths, query strings,
+ * credentials and ports are rejected so the value cannot be used to point the
+ * stellar.toml lookup at an arbitrary URL. `localhost` / `127.0.0.1` (with an
+ * optional port) are allowed for local development.
+ */
+export function parseClientDomain(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new Error("Invalid client_domain: must be a string");
+  }
+  const domain = raw.trim().toLowerCase();
+  if (!domain || domain.length > 253) {
+    throw new Error("Invalid client_domain: must be a valid domain name");
+  }
+  if (!CLIENT_DOMAIN_PATTERN.test(domain) && !isLocalDomain(domain)) {
+    throw new Error(
+      `Invalid client_domain: ${JSON.stringify(raw)} is not a valid domain name`,
+    );
+  }
+  return domain;
+}
+
+/**
+ * Extract the top-level `SIGNING_KEY` from a stellar.toml document.
+ *
+ * Only the document root is considered: keys inside a table (e.g. a
+ * `[[CURRENCIES]]` entry) and commented-out lines are ignored, and the key
+ * name is matched case-sensitively as SEP-1 requires. Returns `null` when no
+ * valid ed25519 public key is published.
+ */
+export function parseStellarTomlSigningKey(toml: string): string | null {
+  for (const rawLine of toml.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    // First table header ends the root table.
+    if (line.startsWith("[")) break;
+
+    const match = line.match(
+      /^SIGNING_KEY\s*=\s*(?:"([^"]*)"|'([^']*)')\s*(?:#.*)?$/,
+    );
+    if (!match) continue;
+
+    const value = (match[1] ?? match[2] ?? "").trim();
+    return StellarSdk.StrKey.isValidEd25519PublicKey(value) ? value : null;
+  }
+  return null;
+}
+
+/**
+ * Resolve the client domain's SEP-10 signing key from its published
+ * `https://<client_domain>/.well-known/stellar.toml`.
+ */
+export async function fetchClientDomainSigningKey(
+  clientDomain: string,
+  fetchFn?: typeof fetch,
+): Promise<string> {
+  let normalizedDomain: string;
+  try {
+    normalizedDomain = parseClientDomain(clientDomain);
+  } catch (error: any) {
+    throw new Error(`Client domain verification failed: ${error.message}`);
+  }
+
+  const cached = clientDomainCache.get(normalizedDomain);
+  if (cached && Date.now() - cached.fetchedAt < CACHE_TTL_MS) {
+    return cached.signingKey;
+  }
+
+  const protocol = isLocalDomain(normalizedDomain) ? "http" : "https";
+  const url = `${protocol}://${normalizedDomain}/.well-known/stellar.toml`;
+
+  const controller = new AbortController();
+  const timeout = setTimeout(
+    () => controller.abort(),
+    STELLAR_TOML_FETCH_TIMEOUT_MS,
+  );
+
+  try {
+    const customFetch = fetchFn || globalThis.fetch;
+    const response = await customFetch(url, {
+      signal: controller.signal,
+      redirect: "error",
+    });
+
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status} fetching stellar.toml`);
+    }
+
+    const text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > STELLAR_TOML_MAX_BYTES) {
+      throw new Error("stellar.toml exceeds the 100KB size limit");
+    }
+
+    const signingKey = parseStellarTomlSigningKey(text);
+    if (!signingKey) {
+      throw new Error(
+        `No valid SIGNING_KEY found in ${normalizedDomain}/.well-known/stellar.toml`,
+      );
+    }
+
+    clientDomainCache.set(normalizedDomain, {
+      signingKey,
+      fetchedAt: Date.now(),
+    });
+    return signingKey;
+  } catch (error: any) {
+    logger.warn(
+      { clientDomain: normalizedDomain, err: error.message },
+      "[SEP-10] Failed to fetch or parse client domain stellar.toml",
+    );
+    throw new Error(
+      `Client domain verification failed: ${error.message || "Unable to fetch SIGNING_KEY"}`,
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Check that `transaction` carries a valid signature from `publicKey`.
+ */
+function isSignedBy(
+  transaction: StellarSdk.Transaction,
+  publicKey: string,
+): boolean {
+  const keypair = StellarSdk.Keypair.fromPublicKey(publicKey);
+  const txHash = Buffer.from(transaction.hash());
+  return transaction.signatures.some((sig) => {
+    try {
+      return keypair.verify(txHash, readDecoratedSignature(sig));
+    } catch {
+      return false;
+    }
+  });
 }
 
 // ============================================================================
@@ -136,6 +359,31 @@ export class Sep10Service {
     return this.serverKeypair.publicKey();
   }
 
+  /** Home domains this server will issue challenges and tokens for. */
+  getAllowedHomeDomains(): string[] {
+    return [
+      this.config.homeDomain,
+      ...(this.config.additionalHomeDomains || []),
+    ].map((d) => d.trim().toLowerCase());
+  }
+
+  /**
+   * Resolve the `home_domain` challenge parameter against the configured
+   * HOME_DOMAIN(s). Defaults to the primary home domain when omitted.
+   */
+  resolveHomeDomain(homeDomain?: string): string {
+    if (homeDomain === undefined || homeDomain === "") {
+      return this.config.homeDomain;
+    }
+    const normalized = homeDomain.trim().toLowerCase();
+    if (!this.getAllowedHomeDomains().includes(normalized)) {
+      throw new Error(
+        `Invalid home_domain: ${homeDomain} is not served by this server`,
+      );
+    }
+    return normalized;
+  }
+
   /**
    * Fetch account signers from the Horizon API
    *
@@ -150,37 +398,61 @@ export class Sep10Service {
     try {
       const server = this.getStellarServer();
       const account = await server.loadAccount(accountId);
+      const thresholdsRaw = (account as any).thresholds ?? {};
+      const rawSigners = Array.isArray((account as any).signers)
+        ? (account as any).signers
+        : [];
 
-      // Get master key weight
-      const masterWeight = (account as any).thresholds?.master_weight ?? 1;
-
-      // Extract all signers
+      // Horizon's signers array is the source of truth. It already includes the
+      // master key. `thresholds.master_weight` is not part of the Horizon
+      // response, so defaulting it to 1 counts a disabled master key.
       const signers: SignerInfo[] = [];
+      const seen = new Set<string>();
 
-      // Add master key as a signer
-      if (masterWeight > 0) {
+      for (const signer of rawSigners) {
+        const signerType = signer.type as string | undefined;
+        if (signerType && signerType !== "ed25519_public_key") {
+          continue;
+        }
+
+        const publicKey = String(signer.key || "");
+        const weight = Number(signer.weight ?? 0);
+        if (
+          !publicKey ||
+          !Sep10Service.isValidPublicKey(publicKey) ||
+          !Number.isFinite(weight) ||
+          weight <= 0 ||
+          seen.has(publicKey)
+        ) {
+          continue;
+        }
+
+        seen.add(publicKey);
+        signers.push({ publicKey, weight });
+      }
+
+      const explicitMasterWeight = Number(thresholdsRaw.master_weight);
+      if (
+        !seen.has(accountId) &&
+        Number.isFinite(explicitMasterWeight) &&
+        explicitMasterWeight > 0
+      ) {
         signers.push({
           publicKey: accountId,
-          weight: masterWeight,
+          weight: explicitMasterWeight,
         });
+        seen.add(accountId);
       }
 
-      // Add other signers
-      if ((account as any).signers) {
-        for (const signer of (account as any).signers) {
-          if (signer.type === "ed25519_public_key") {
-            signers.push({
-              publicKey: signer.key,
-              weight: signer.weight,
-            });
-          }
-        }
-      }
+      const masterWeight = seen.has(accountId)
+        ? (signers.find((signer) => signer.publicKey === accountId)?.weight ??
+          0)
+        : 0;
 
       const thresholds: AccountThresholds = {
-        lowThreshold: (account as any).thresholds?.low_threshold ?? 0,
-        mediumThreshold: (account as any).thresholds?.med_threshold ?? 0,
-        highThreshold: (account as any).thresholds?.high_threshold ?? 0,
+        lowThreshold: Number(thresholdsRaw.low_threshold ?? 0),
+        mediumThreshold: Number(thresholdsRaw.med_threshold ?? 0),
+        highThreshold: Number(thresholdsRaw.high_threshold ?? 0),
       };
 
       return { signers, thresholds, masterWeight };
@@ -217,7 +489,12 @@ export class Sep10Service {
 
     // Check each signature in the transaction
     for (const sig of transaction.signatures) {
-      const signatureBuffer = Buffer.from(sig.signature.toString(), "hex");
+      let signatureBuffer: Buffer;
+      try {
+        signatureBuffer = readDecoratedSignature(sig);
+      } catch {
+        continue;
+      }
 
       // Try to verify this signature against each signer
       for (const signer of signers) {
@@ -273,10 +550,14 @@ export class Sep10Service {
       this.serverKeypair.publicKey(),
     );
 
-    console.log(
-      `[SEP-10] Account: ${clientAccountId}, ` +
-        `Required weight: ${thresholds.mediumThreshold}, ` +
-        `Actual weight: ${clientSignatureWeight}`,
+    logger.info(
+      {
+        account: clientAccountId,
+        requiredWeight: thresholds.mediumThreshold,
+        actualWeight: clientSignatureWeight,
+        masterWeight,
+      },
+      "[SEP-10] Evaluated multisig signer weights",
     );
 
     return clientSignatureWeight >= thresholds.mediumThreshold;
@@ -287,18 +568,33 @@ export class Sep10Service {
    *
    * @param clientPublicKey - The client's Stellar public key
    * @param homeDomain - Optional home domain (defaults to config)
+   * @param clientDomain - Optional client domain to verify against stellar.toml (#1946)
    * @returns Challenge response with transaction XDR and network passphrase
    */
-  generateChallenge(
+  async generateChallenge(
     clientPublicKey: string,
     homeDomain?: string,
-  ): Sep10ChallengeResponse {
+    clientDomain?: string,
+    fetchFn?: typeof fetch,
+  ): Promise<Sep10ChallengeResponse> {
     // Validate account address
     if (!Sep10Service.isValidPublicKey(clientPublicKey)) {
       throw new Error("Invalid Stellar public key");
     }
 
-    const domain = homeDomain || this.config.homeDomain;
+    const domain = this.resolveHomeDomain(homeDomain);
+
+    // Client attribution: resolve the client domain's published SIGNING_KEY
+    // from its stellar.toml before issuing a challenge (#1946, #2426).
+    let normalizedClientDomain: string | null = null;
+    let clientDomainSigningKey: string | null = null;
+    if (clientDomain !== undefined && clientDomain !== "") {
+      normalizedClientDomain = parseClientDomain(clientDomain);
+      clientDomainSigningKey = await fetchClientDomainSigningKey(
+        normalizedClientDomain,
+        fetchFn,
+      );
+    }
     const now = Math.floor(Date.now() / 1000);
     // v16+ rejects inverted timebounds (minTime > maxTime) at build time, so a
     // non-positive expiry yields valid bounds whose maxTime is already in the past
@@ -306,7 +602,7 @@ export class Sep10Service {
     const timebounds =
       this.config.challengeExpiresIn < 0
         ? {
-            minTime: String(now - 60),
+            minTime: String(now + this.config.challengeExpiresIn - 60),
             maxTime: String(now + this.config.challengeExpiresIn),
           }
         : {
@@ -348,6 +644,18 @@ export class Sep10Service {
       }),
     );
 
+    // Add client_domain operation if requested. Per SEP-10 its source is the
+    // client domain's SIGNING_KEY, which must also sign the challenge.
+    if (normalizedClientDomain && clientDomainSigningKey) {
+      builder = builder.addOperation(
+        StellarSdk.Operation.manageData({
+          name: "client_domain",
+          value: normalizedClientDomain,
+          source: clientDomainSigningKey,
+        }),
+      );
+    }
+
     // Add web_auth_domain operation from server
     builder = builder.addOperation(
       StellarSdk.Operation.manageData({
@@ -377,6 +685,7 @@ export class Sep10Service {
   async verifyChallenge(
     transactionXDR: string,
     clientAccountID?: string,
+    fetchFn?: typeof fetch,
   ): Promise<Sep10TokenResponse> {
     // Parse the transaction from XDR
     let transaction: StellarSdk.Transaction;
@@ -394,15 +703,19 @@ export class Sep10Service {
       throw new Error("Transaction sequence number must be 0");
     }
 
-    // Verify timebounds
+    // Verify timebounds (#1942)
     const timeBounds = transaction.timeBounds;
-    if (!timeBounds) {
+    if (!timeBounds || !timeBounds.minTime || !timeBounds.maxTime) {
       throw new Error("Transaction must have timebounds");
     }
 
     const now = Math.floor(Date.now() / 1000);
     const minTime = parseInt(timeBounds.minTime, 10);
     const maxTime = parseInt(timeBounds.maxTime, 10);
+
+    if (isNaN(minTime) || isNaN(maxTime) || (maxTime === 0 && minTime === 0)) {
+      throw new Error("Invalid challenge timebounds");
+    }
 
     if (now < minTime) {
       throw new Error("Transaction is not yet valid");
@@ -427,13 +740,23 @@ export class Sep10Service {
       );
     }
 
+    // The first operation must be `<home_domain> auth` for a HOME_DOMAIN this
+    // server actually serves.
+    const firstOpName = String((firstOp as any).name || "");
+    const authenticatedHomeDomain = firstOpName.endsWith(" auth")
+      ? firstOpName.slice(0, -" auth".length).toLowerCase()
+      : "";
+    if (!this.getAllowedHomeDomains().includes(authenticatedHomeDomain)) {
+      throw new Error("Invalid home domain in challenge transaction");
+    }
+
     // Verify server signature (always required for SEP-10)
     const txHash = transaction.hash();
     const serverSigned = transaction.signatures.some((sig) => {
       try {
         return this.serverKeypair.verify(
           Buffer.from(txHash),
-          Buffer.from(sig.signature.toString(), "hex"),
+          readDecoratedSignature(sig),
         );
       } catch {
         return false;
@@ -468,8 +791,58 @@ export class Sep10Service {
       );
     }
 
+    // Client attribution: when a client_domain operation is present, its
+    // source must be the SIGNING_KEY published in that domain's stellar.toml
+    // and the challenge must carry that key's signature (#1946, #2426).
+    const clientDomainOps = transaction.operations.filter(
+      (op: any) => op.type === "manageData" && op.name === "client_domain",
+    ) as any[];
+    if (clientDomainOps.length > 1) {
+      throw new Error("Challenge must contain at most one client_domain operation");
+    }
+    const clientDomainOp = clientDomainOps[0];
+    if (clientDomainOp) {
+      if (!clientDomainOp.value) {
+        throw new Error("client_domain operation must have a value");
+      }
+      const clientDomainStr = parseClientDomain(
+        Buffer.from(clientDomainOp.value).toString("utf8"),
+      );
+
+      // Verify client domain authorization via stellar.toml (SIGNING_KEY or ACCOUNTS) or DNS TXT (#2562)
+      const domainVerificationKey = clientDomainOp.source || clientPublicKey;
+      const authResult = await assertClientDomainAuthorized(
+        clientDomainStr,
+        domainVerificationKey,
+        { fetchFn },
+      );
+
+      const clientDomainSigningKey = await fetchClientDomainSigningKey(
+        clientDomainStr,
+        fetchFn,
+      );
+
+      if (
+        clientDomainOp.source &&
+        clientDomainOp.source !== clientDomainSigningKey &&
+        !authResult.accounts?.includes(clientDomainOp.source) &&
+        !authResult.authorizedKeys?.includes(clientDomainOp.source)
+      ) {
+        throw new Error(
+          `client_domain operation source does not match ${clientDomainStr} SIGNING_KEY`,
+        );
+      }
+
+      const signingKeyToVerify = clientDomainOp.source || clientDomainSigningKey;
+      if (!isSignedBy(transaction, signingKeyToVerify)) {
+        throw new Error(
+          `Transaction is not signed by client domain SIGNING_KEY (${signingKeyToVerify})`,
+        );
+      }
+    }
+
     // Issue a JWT token
-    return this.issueToken(clientPublicKey);
+    return this.issueToken(clientPublicKey, authenticatedHomeDomain);
   }
 
   /**
@@ -478,7 +851,10 @@ export class Sep10Service {
    * @param clientPublicKey - The Stellar public key of the authenticated client
    * @returns JWT token response
    */
-  issueToken(clientPublicKey: string): Sep10TokenResponse {
+  issueToken(
+    clientPublicKey: string,
+    homeDomain: string = this.config.homeDomain,
+  ): Sep10TokenResponse {
     const iat = Math.floor(Date.now() / 1000);
     const exp = iat + 3600; // 1 hour from now
 
@@ -488,7 +864,7 @@ export class Sep10Service {
       iat,
       exp,
       jti: uuidv4(),
-      home_domain: this.config.homeDomain,
+      home_domain: homeDomain,
     };
 
     const token = jwt.sign(payload, this.config.jwtSecret, {
@@ -547,7 +923,7 @@ export function createSep10Router(service?: Sep10Service): Router {
    * SEP-10 challenge endpoint
    * Returns a challenge transaction for the client to sign
    */
-  router.get("/", (req: Request, res: Response) => {
+  router.get("/", async (req: Request, res: Response) => {
     if (!sep10Service) {
       throw createError(
         ERROR_CODES.SERVICE_UNAVAILABLE,
@@ -559,7 +935,7 @@ export function createSep10Router(service?: Sep10Service): Router {
     }
 
     try {
-      const { account, home_domain } = req.query;
+      const { account, home_domain, client_domain } = req.query;
 
       // Validate required parameters
       if (!account || typeof account !== "string") {
@@ -573,9 +949,10 @@ export function createSep10Router(service?: Sep10Service): Router {
       }
 
       // Generate the challenge transaction
-      const challenge = sep10Service.generateChallenge(
+      const challenge = await sep10Service.generateChallenge(
         account,
         home_domain as string | undefined,
+        client_domain as string | undefined,
       );
 
       return res.json(challenge);

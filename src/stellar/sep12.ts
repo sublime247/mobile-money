@@ -1,5 +1,5 @@
 import logger from "../utils/logger";
-import { Router, Request, Response } from "express";
+import { Router, Request, Response, NextFunction } from "express";
 import { Pool } from "pg";
 import { sep12RateLimiter } from "../middleware/rateLimit";
 import { upload } from "../middleware/upload";
@@ -19,7 +19,26 @@ import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
 import { UserModel } from "../models/users";
 import { CustomerDataMaskingService } from "../services/customerDataMaskingService";
-import { createDeleteCustomerHandler } from "../routes/sep12";
+import {
+  createDeleteCustomerHandler,
+  sep12DocumentUploadMiddleware,
+} from "../routes/sep12";
+import {
+  kycSanitizeBody,
+  sanitizeKycPayload,
+  sanitizeKycString,
+} from "../validators/kycSanitizer";
+import {
+  CustomerService,
+  defaultCustomerService,
+  customerEvents,
+  CustomerTransitionResult,
+} from "../services/customerService";
+import {
+  KYC_STATUS_UPDATED,
+  KycStatusUpdatedEvent,
+  kycStatusEvents,
+} from "../services/kycStatusEvents";
 
 /**
  * SEP-12: KYC API
@@ -67,6 +86,7 @@ export interface Sep12CustomerFields {
   photo_id_front?: string; // Base64 or URL
   photo_id_back?: string;
   photo_proof_residence?: string;
+  biometric_photo?: string; // Live photo used for face-match verification
 
   // Organization fields (for businesses)
   organization_name?: string;
@@ -134,6 +154,7 @@ const PutCustomerSchema = z.object({
   photo_id_front: z.string().optional(),
   photo_id_back: z.string().optional(),
   photo_proof_residence: z.string().optional(),
+  biometric_photo: z.string().optional(),
   
   // Organization
   organization_name: z.string().optional(),
@@ -150,6 +171,53 @@ const PutCustomerSchema = z.object({
 }).catchall(z.any()); // Catch all unmapped dynamic fields
 
 // ============================================================================
+// Customer status webhook payload (#2427)
+// ============================================================================
+
+/**
+ * Body POSTed to registered partner anchors when a customer's KYC review
+ * completes. Deliveries are signed with HMAC-SHA256 over
+ * `<timestamp>.<body>` using the partner's shared secret (headers
+ * `X-Momo-Signature`, `X-Momo-Timestamp`, `X-Webhook-Signature`) and queued
+ * in BullMQ with retries — see `queue/customerCallbackQueue.ts`.
+ */
+export const Sep12StatusWebhookPayloadSchema = z
+  .object({
+    event: z.enum(["customer.kyc.accepted", "customer.kyc.rejected"]),
+    event_id: z.string().min(1),
+    customer_id: z.string().min(1),
+    account: z.string().nullable(),
+    previous_status: z.nativeEnum(Sep12CustomerStatus),
+    current_status: z.enum([
+      Sep12CustomerStatus.ACCEPTED,
+      Sep12CustomerStatus.REJECTED,
+    ]),
+    status: z.enum([Sep12CustomerStatus.ACCEPTED, Sep12CustomerStatus.REJECTED]),
+    reason: z.string().nullable(),
+    timestamp: z.string().datetime(),
+    metadata: z.record(z.string(), z.unknown()).optional(),
+  })
+  .superRefine((payload, ctx) => {
+    if (payload.status === Sep12CustomerStatus.ACCEPTED && payload.reason) {
+      ctx.addIssue({
+        code: "custom",
+        message: "reason is only sent for REJECTED customers",
+        path: ["reason"],
+      });
+    }
+  });
+
+export type Sep12StatusWebhookPayload = z.infer<
+  typeof Sep12StatusWebhookPayloadSchema
+>;
+
+/** Statuses that trigger a partner webhook. */
+const NOTIFIABLE_STATUSES = new Set<Sep12CustomerStatus>([
+  Sep12CustomerStatus.ACCEPTED,
+  Sep12CustomerStatus.REJECTED,
+]);
+
+// ============================================================================
 // SEP-12 Service
 // ============================================================================
 
@@ -157,11 +225,78 @@ export class Sep12Service {
   private kycService: KYCService;
   private db: Pool;
   private userModel: UserModel;
+  public customerService: CustomerService;
 
-  constructor(db: Pool) {
+  constructor(db: Pool, customerService?: CustomerService) {
     this.db = db;
     this.kycService = new KYCService(db);
     this.userModel = new UserModel();
+    this.customerService = customerService || defaultCustomerService;
+  }
+
+  /**
+   * Notify registered partner anchors that a customer's KYC review finished.
+   *
+   * Dispatches only when the customer moves into ACCEPTED or REJECTED from a
+   * different status; repeated provider events for an unchanged status are
+   * ignored. The failure reason is included only for REJECTED customers.
+   *
+   * @returns the transition result, or `null` when no webhook is due.
+   */
+  async notifyCustomerStatusChange(
+    event: KycStatusUpdatedEvent,
+  ): Promise<CustomerTransitionResult | null> {
+    if (!event.userId) {
+      return null;
+    }
+
+    const level = (event.kycLevel as KYCLevel) || KYCLevel.NONE;
+    const currentStatus = this.mapKYCStatusToSep12(
+      event.status as KYCStatus,
+      level,
+    );
+    if (!NOTIFIABLE_STATUSES.has(currentStatus)) {
+      return null;
+    }
+
+    const previousStatus = event.previousStatus
+      ? this.mapKYCStatusToSep12(event.previousStatus as KYCStatus, level)
+      : Sep12CustomerStatus.PROCESSING;
+    if (
+      event.previousStatus &&
+      (event.previousStatus === event.status ||
+        previousStatus === currentStatus)
+    ) {
+      return null;
+    }
+
+    let account: string | undefined;
+    try {
+      const result = await this.db.query<{ stellar_address: string | null }>(
+        "SELECT stellar_address FROM users WHERE id = $1",
+        [event.userId],
+      );
+      account = result.rows[0]?.stellar_address ?? undefined;
+    } catch (error) {
+      logger.warn(
+        {
+          customerId: event.userId,
+          error: error instanceof Error ? error.message : String(error),
+        },
+        "[SEP-12] Could not resolve Stellar account for status webhook",
+      );
+    }
+
+    const isRejected = currentStatus === Sep12CustomerStatus.REJECTED;
+    return this.customerService.transitionCustomerStatus({
+      customerId: event.userId,
+      account,
+      previousStatus,
+      currentStatus,
+      reason: isRejected
+        ? event.rejectionReason || "Customer verification was rejected"
+        : undefined,
+    });
   }
 
   /**
@@ -428,43 +563,68 @@ export class Sep12Service {
   ): Promise<Sep12CustomerResponse> {
     try {
       const validatedData = PutCustomerSchema.parse(data);
-
+      // Sanitize all string fields (issue #1973): reject HTML/SQL/command
+      // injection payloads and escape the surviving values before persistence.
       const {
         account,
         memo,
         memo_type,
         type,
-        first_name,
-        last_name,
+        first_name: rawFirstName,
+        last_name: rawLastName,
         email_address,
         mobile_number,
         birth_date,
         birth_place,
         birth_country,
-        address,
+        address: rawAddress,
         address_country_code,
         state_or_province,
-        city,
+        city: rawCity,
         postal_code,
         id_type,
         id_country_code,
         id_issue_date,
         id_expiration_date,
-        id_number,
+        id_number: rawIdNumber,
         photo_id_front,
         photo_id_back,
         photo_proof_residence,
-        organization_name,
-        organization_registration_number,
+        biometric_photo,
+        organization_name: rawOrganizationName,
+        organization_registration_number: rawOrganizationRegNumber,
         organization_registration_date,
-        organization_registered_address,
-        tax_id,
+        organization_registered_address: rawOrganizationAddress,
+        tax_id: rawTaxId,
         tax_id_name,
-        occupation,
-        employer_name,
-        employer_address,
+        occupation: rawOccupation,
+        employer_name: rawEmployerName,
+        employer_address: rawEmployerAddress,
         ...customFields
       } = validatedData;
+
+      const first_name = rawFirstName ? sanitizeKycString("first_name", rawFirstName) : rawFirstName;
+      const last_name = rawLastName ? sanitizeKycString("last_name", rawLastName) : rawLastName;
+      const address = rawAddress ? sanitizeKycString("address", rawAddress) : rawAddress;
+      const city = rawCity ? sanitizeKycString("city", rawCity) : rawCity;
+      const id_number = rawIdNumber ? sanitizeKycString("id_number", rawIdNumber) : rawIdNumber;
+      const organization_name = rawOrganizationName
+        ? sanitizeKycString("organization_name", rawOrganizationName)
+        : rawOrganizationName;
+      const organization_registration_number = rawOrganizationRegNumber
+        ? sanitizeKycString("organization_registration_number", rawOrganizationRegNumber)
+        : rawOrganizationRegNumber;
+      const organization_registered_address = rawOrganizationAddress
+        ? sanitizeKycString("organization_registered_address", rawOrganizationAddress)
+        : rawOrganizationAddress;
+      const tax_id = rawTaxId ? sanitizeKycString("tax_id", rawTaxId) : rawTaxId;
+      const occupation = rawOccupation ? sanitizeKycString("occupation", rawOccupation) : rawOccupation;
+      const employer_name = rawEmployerName
+        ? sanitizeKycString("employer_name", rawEmployerName)
+        : rawEmployerName;
+      const employer_address = rawEmployerAddress
+        ? sanitizeKycString("employer_address", rawEmployerAddress)
+        : rawEmployerAddress;
 
       // Find or create user by Stellar account
       let userId: string;
@@ -522,7 +682,9 @@ export class Sep12Service {
             }
           : undefined,
         custom_fields:
-          Object.keys(customFields).length > 0 ? customFields : undefined,
+          Object.keys(customFields).length > 0
+            ? (sanitizeKycPayload(customFields) as typeof customFields)
+            : undefined,
       };
 
       let applicant;
@@ -577,6 +739,17 @@ export class Sep12Service {
           side: "back",
           filename: `id_back_${Date.now()}.jpg`,
           data: photo_id_back,
+        });
+      }
+
+      if (biometric_photo) {
+        if (!applicantId) {
+          throw new Error("applicantId is required for face-match verification");
+        }
+        await this.kycService.submitFaceMatch({
+          applicantId,
+          biometricPayload: biometric_photo,
+          filename: `biometric_${Date.now()}.jpg`,
         });
       }
 
@@ -648,12 +821,66 @@ export class Sep12Service {
 }
 
 // ============================================================================
+// KYC status → partner webhook trigger
+// ============================================================================
+
+let activeKycStatusListener:
+  | ((event: KycStatusUpdatedEvent) => void)
+  | null = null;
+
+/**
+ * Subscribe `service` to KYC status updates so partner anchors are notified
+ * when a customer is accepted or rejected. Only one trigger is active at a
+ * time; attaching again replaces the previous one so repeated router
+ * construction never sends duplicate webhooks.
+ *
+ * @returns a function that detaches the trigger.
+ */
+export function attachKycStatusWebhookTrigger(
+  service: Sep12Service,
+): () => void {
+  detachKycStatusWebhookTrigger();
+
+  const listener = (event: KycStatusUpdatedEvent) => {
+    service.notifyCustomerStatusChange(event).catch((error) => {
+      logger.error(
+        {
+          applicantId: event.applicantId,
+          customerId: event.userId,
+          error: error instanceof Error ? error.message : String(error),
+        },
+        "[SEP-12] Failed to dispatch customer status webhook",
+      );
+    });
+  };
+
+  kycStatusEvents.on(KYC_STATUS_UPDATED, listener);
+  activeKycStatusListener = listener;
+
+  return () => {
+    if (activeKycStatusListener === listener) {
+      detachKycStatusWebhookTrigger();
+    }
+  };
+}
+
+export function detachKycStatusWebhookTrigger(): void {
+  if (activeKycStatusListener) {
+    kycStatusEvents.off(KYC_STATUS_UPDATED, activeKycStatusListener);
+    activeKycStatusListener = null;
+  }
+}
+
+// ============================================================================
 // Express Router
 // ============================================================================
 
 export const createSep12Router = (db: Pool): Router => {
   const router = Router();
   const sep12Service = new Sep12Service(db);
+
+  // Notify partner anchors when KYC review completes (#2427).
+  attachKycStatusWebhookTrigger(sep12Service);
 
   // Rate limiter for SEP-12 endpoints
   const sep12Limiter = sep12RateLimiter;
@@ -704,18 +931,11 @@ export const createSep12Router = (db: Pool): Router => {
   router.put(
     "/customer",
     sep12Limiter,
-    upload.any(),
+    sep12DocumentUploadMiddleware,
+    kycSanitizeBody,
     async (req: Request, res: Response) => {
       try {
         const customerData = { ...req.body };
-
-        // Support multipart upload: parse custom documents and map as base64 fields so KYC validation parses them
-        if (req.files && Array.isArray(req.files)) {
-          req.files.forEach((file: any) => {
-            customerData[file.fieldname] = file.buffer.toString("base64");
-          });
-        }
-
         const customer = await sep12Service.putCustomer(customerData);
         res.json(customer);
       } catch (error: any) {
@@ -744,4 +964,5 @@ export const createSep12Router = (db: Pool): Router => {
   return router;
 };
 
+export { CustomerService, defaultCustomerService, customerEvents };
 export default createSep12Router;

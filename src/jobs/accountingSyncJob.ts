@@ -1,5 +1,6 @@
 import cron from "node-cron";
 import { AccountingService } from "../services/accounting";
+import { withSingletonLock } from "./jobLock";
 
 const logger = console;
 
@@ -19,7 +20,10 @@ export class AccountingSyncJob {
         return;
       }
 
-      await this.runDailySync();
+      // Shares one lock key with the fee sync so the two never overlap across replicas.
+      await withSingletonLock("accounting-sync", () => this.runDailySync(), {
+        ttlMs: 2 * 60 * 60_000,
+      });
     });
 
     // Also run hourly for fee revenue sync (more frequent for better tracking)
@@ -29,7 +33,9 @@ export class AccountingSyncJob {
         return;
       }
 
-      await this.runFeeRevenueSync();
+      await withSingletonLock("accounting-sync", () => this.runFeeRevenueSync(), {
+        ttlMs: 2 * 60 * 60_000,
+      });
     });
 
     logger.info("Accounting sync jobs scheduled");

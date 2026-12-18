@@ -3,7 +3,8 @@
 #![allow(deprecated)]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, token, Address, Env, IntoVal, Symbol, Vec,
+    contract, contracterror, contractevent, contractimpl, contracttype, panic_with_error, token,
+    Address, Env, IntoVal, Symbol, Vec,
 };
 
 // ── Error types ──────────────────────────────────────────────
@@ -19,6 +20,13 @@ pub enum RouterError {
     InvalidAmount = 5,
     DeadlineReached = 6,
     PoolNotFound = 7,
+    ContractPaused = 8,
+    NotEmergencyAdmin = 9,
+    /// A protected entrypoint was re-entered while a previous invocation was
+    /// still in flight.
+    ReentrancyGuard = 10,
+    /// The caller is not allowed to invoke this entrypoint.
+    Unauthorized = 11,
 }
 
 // ── Liquidity Pool ────────────────────────────────────────────
@@ -55,6 +63,82 @@ pub struct RouterState {
 
 const ROUTER_STATE_KEY: &str = "ROUTER_STATE";
 
+// ── Emergency pause state ─────────────────────────────────────
+
+#[contracttype]
+#[derive(Clone)]
+pub struct PauseState {
+    pub paused: bool,
+    pub emergency_admin: Address,
+}
+
+const PAUSE_STATE_KEY: &str = "PAUSE_STATE";
+
+#[contractevent(topics = ["ContractPaused"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractPaused {
+    #[topic]
+    pub admin: Address,
+}
+
+#[contractevent(topics = ["ContractUnpaused"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContractUnpaused {
+    #[topic]
+    pub admin: Address,
+}
+
+#[contractevent(topics = ["PayoutExecuted"])]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PayoutExecuted {
+    #[topic]
+    pub token: Address,
+    #[topic]
+    pub recipient: Address,
+    pub amount: i128,
+}
+
+// ── Reentrancy guard ──────────────────────────────────────────
+
+/// Instance-storage key for the reentrancy lock. Present only while a
+/// protected entrypoint is executing.
+pub(crate) const REENTRANCY_KEY: &str = "REENTRANCY_LOCK";
+
+/// Non-reentrant guard held for the duration of an external payout entrypoint.
+///
+/// Acquiring the guard sets a status flag in instance storage; any nested call
+/// into a protected method while the flag is set panics with
+/// `RouterError::ReentrancyGuard`, reverting the whole transaction. The flag is
+/// cleared in `Drop`, so it is released on every exit path: normal return,
+/// early `Err` return (e.g. a slippage or transfer failure surfaced as an
+/// error), and unwinding. A panic inside a host call (such as a failing token
+/// transfer) additionally rolls back the frame's storage writes, so the flag
+/// can never be left behind for the next caller.
+///
+/// Soroban's host currently rejects re-entry into a contract that is already
+/// on the call stack; this guard is defence-in-depth on top of that rule and
+/// also protects cross-entrypoint reentrancy (e.g. `route_payment` →
+/// `execute_payout`).
+pub(crate) struct ReentrancyGuard<'a> {
+    env: &'a Env,
+}
+
+impl<'a> ReentrancyGuard<'a> {
+    pub(crate) fn enter(env: &'a Env) -> Self {
+        if env.storage().instance().has(&REENTRANCY_KEY) {
+            panic_with_error!(env, RouterError::ReentrancyGuard);
+        }
+        env.storage().instance().set(&REENTRANCY_KEY, &true);
+        Self { env }
+    }
+}
+
+impl Drop for ReentrancyGuard<'_> {
+    fn drop(&mut self) {
+        self.env.storage().instance().remove(&REENTRANCY_KEY);
+    }
+}
+
 // ── Router Contract ───────────────────────────────────────────
 
 #[contract]
@@ -84,7 +168,104 @@ impl Router {
         };
 
         env.storage().instance().set(&ROUTER_STATE_KEY, &state);
+
+        // The owner is the initial emergency admin; it can be rotated with
+        // `set_emergency_admin`.
+        let pause_state = PauseState {
+            paused: false,
+            emergency_admin: owner,
+        };
+        env.storage().instance().set(&PAUSE_STATE_KEY, &pause_state);
         env.storage().instance().extend_ttl(1000, 10000);
+    }
+
+    // ── Emergency pause control ───────────────────────────────
+
+    /// Replace the emergency admin. Only the router owner may rotate it.
+    pub fn set_emergency_admin(env: Env, caller: Address, new_admin: Address) {
+        caller.require_auth();
+
+        let state: RouterState = env
+            .storage()
+            .instance()
+            .get(&ROUTER_STATE_KEY)
+            .expect("not initialized");
+        assert!(caller == state.owner, "only owner can set emergency admin");
+
+        let mut pause_state = Self::load_pause_state(&env);
+        pause_state.emergency_admin = new_admin;
+        env.storage().instance().set(&PAUSE_STATE_KEY, &pause_state);
+        env.storage().instance().extend_ttl(1000, 10000);
+    }
+
+    /// Pause all routing and swap execution. Restricted to the emergency admin.
+    pub fn pause(env: Env, caller: Address) -> Result<(), RouterError> {
+        caller.require_auth();
+
+        let mut pause_state = Self::load_pause_state(&env);
+        if caller != pause_state.emergency_admin {
+            return Err(RouterError::NotEmergencyAdmin);
+        }
+
+        pause_state.paused = true;
+        env.storage().instance().set(&PAUSE_STATE_KEY, &pause_state);
+        env.storage().instance().extend_ttl(1000, 10000);
+
+        ContractPaused { admin: caller }.publish(&env);
+        Ok(())
+    }
+
+    /// Resume routing and swap execution. Restricted to the emergency admin.
+    pub fn unpause(env: Env, caller: Address) -> Result<(), RouterError> {
+        caller.require_auth();
+
+        let mut pause_state = Self::load_pause_state(&env);
+        if caller != pause_state.emergency_admin {
+            return Err(RouterError::NotEmergencyAdmin);
+        }
+
+        pause_state.paused = false;
+        env.storage().instance().set(&PAUSE_STATE_KEY, &pause_state);
+        env.storage().instance().extend_ttl(1000, 10000);
+
+        ContractUnpaused { admin: caller }.publish(&env);
+        Ok(())
+    }
+
+    /// Returns true while the router is paused.
+    pub fn is_paused(env: Env) -> bool {
+        Self::load_pause_state(&env).paused
+    }
+
+    /// Returns the address allowed to pause/unpause the router.
+    pub fn get_emergency_admin(env: Env) -> Address {
+        Self::load_pause_state(&env).emergency_admin
+    }
+
+    fn load_pause_state(env: &Env) -> PauseState {
+        if let Some(pause_state) = env.storage().instance().get(&PAUSE_STATE_KEY) {
+            return pause_state;
+        }
+
+        // Upgrade compatibility: contracts initialized before pause control was
+        // added have no pause state. Default to unpaused with the router owner
+        // as the emergency admin.
+        let state: RouterState = env
+            .storage()
+            .instance()
+            .get(&ROUTER_STATE_KEY)
+            .expect("not initialized");
+        PauseState {
+            paused: false,
+            emergency_admin: state.owner,
+        }
+    }
+
+    fn ensure_not_paused(env: &Env) -> Result<(), RouterError> {
+        if Self::load_pause_state(env).paused {
+            return Err(RouterError::ContractPaused);
+        }
+        Ok(())
     }
 
     // ── add_pool ─────────────────────────────────────────────
@@ -157,6 +338,8 @@ impl Router {
         amount_in: i128,
         max_hops: u32,
     ) -> Result<Vec<Address>, RouterError> {
+        Self::ensure_not_paused(&env)?;
+
         soroban_sdk::assert_with_error!(&env, amount_in > 0, RouterError::InvalidAmount);
         soroban_sdk::assert_with_error!(&env, max_hops > 0, RouterError::RouteNotFound);
 
@@ -266,12 +449,115 @@ impl Router {
         min_amount_out: i128,
         deadline: u32,
     ) -> Result<i128, RouterError> {
+        let _guard = ReentrancyGuard::enter(&env);
         caller.require_auth();
-
-        soroban_sdk::assert_with_error!(&env, amount_in > 0, RouterError::InvalidAmount);
-        soroban_sdk::assert_with_error!(&env, min_amount_out > 0, RouterError::InvalidAmount);
-        soroban_sdk::assert_with_error!(
+        Self::swap_and_settle(
             &env,
+            &caller,
+            &caller,
+            &path,
+            &asset_in,
+            &asset_out,
+            amount_in,
+            min_amount_out,
+            deadline,
+        )
+    }
+
+    // ── route_payment (non-reentrant) ─────────────────────────
+
+    /// Route a payment from `caller` to `recipient` along `path`, converting
+    /// `asset_in` into `asset_out`. The final output is paid to `recipient`.
+    pub fn route_payment(
+        env: Env,
+        caller: Address,
+        recipient: Address,
+        path: Vec<Address>,
+        asset_in: Address,
+        asset_out: Address,
+        amount_in: i128,
+        min_amount_out: i128,
+        deadline: u32,
+    ) -> Result<i128, RouterError> {
+        let _guard = ReentrancyGuard::enter(&env);
+        caller.require_auth();
+        Self::swap_and_settle(
+            &env,
+            &caller,
+            &recipient,
+            &path,
+            &asset_in,
+            &asset_out,
+            amount_in,
+            min_amount_out,
+            deadline,
+        )
+    }
+
+    // ── execute_payout (non-reentrant) ────────────────────────
+
+    /// Pay `amount` of `token` held by the router out to `recipient`.
+    /// Restricted to the router owner.
+    pub fn execute_payout(
+        env: Env,
+        caller: Address,
+        token: Address,
+        recipient: Address,
+        amount: i128,
+    ) -> Result<(), RouterError> {
+        let _guard = ReentrancyGuard::enter(&env);
+        caller.require_auth();
+        Self::ensure_not_paused(&env)?;
+
+        let state: RouterState = env
+            .storage()
+            .instance()
+            .get(&ROUTER_STATE_KEY)
+            .expect("not initialized");
+        if caller != state.owner {
+            return Err(RouterError::Unauthorized);
+        }
+        if amount <= 0 {
+            return Err(RouterError::InvalidAmount);
+        }
+
+        token::Client::new(&env, &token).transfer(
+            &env.current_contract_address(),
+            &recipient,
+            &amount,
+        );
+
+        PayoutExecuted {
+            token,
+            recipient,
+            amount,
+        }
+        .publish(&env);
+        Ok(())
+    }
+
+    /// Returns true while a protected entrypoint holds the reentrancy lock.
+    pub fn reentrancy_guard_active(env: Env) -> bool {
+        env.storage().instance().has(&REENTRANCY_KEY)
+    }
+
+    fn swap_and_settle(
+        env: &Env,
+        caller: &Address,
+        recipient: &Address,
+        path: &Vec<Address>,
+        asset_in: &Address,
+        asset_out: &Address,
+        amount_in: i128,
+        min_amount_out: i128,
+        deadline: u32,
+    ) -> Result<i128, RouterError> {
+        Self::ensure_not_paused(env)?;
+
+        soroban_sdk::assert_with_error!(env, amount_in > 0, RouterError::InvalidAmount);
+        soroban_sdk::assert_with_error!(env, min_amount_out > 0, RouterError::InvalidAmount);
+        soroban_sdk::assert_with_error!(
+            env,
             env.ledger().sequence() < deadline,
             RouterError::DeadlineReached
         );
@@ -287,7 +573,7 @@ impl Router {
         }
 
         // Resolve each hop to its concrete pool, verifying continuity
-        let mut resolved_pools = Vec::new(&env);
+        let mut resolved_pools = Vec::new(env);
         let mut current_asset = asset_in.clone();
 
         for pool_addr in path.iter() {
@@ -305,19 +591,19 @@ impl Router {
             }
         }
 
-        if current_asset != asset_out {
+        if current_asset != *asset_out {
             return Err(RouterError::RouteNotFound);
         }
 
         // Transfer input tokens from caller to this contract
-        let input_token = token::Client::new(&env, &asset_in);
-        input_token.transfer(&caller, env.current_contract_address(), &amount_in);
+        let input_token = token::Client::new(env, asset_in);
+        input_token.transfer(caller, env.current_contract_address(), &amount_in);
 
         // Execute each hop atomically through the pool contracts
         let mut current_amount = amount_in;
 
         for pool in resolved_pools.iter() {
-            let output_amount = Self::check_slippage(&env, &pool, current_amount, &state)?;
+            let output_amount = Self::check_slippage(env, &pool, current_amount, &state)?;
             current_amount = output_amount;
         }
 
@@ -326,12 +612,12 @@ impl Router {
             return Err(RouterError::SlippageExceeded);
         }
 
-        // Transfer output tokens to the caller (recipient)
-        let output_token = token::Client::new(&env, &asset_out);
-        output_token.transfer(&env.current_contract_address(), &caller, &current_amount);
+        // Transfer output tokens to the recipient
+        let output_token = token::Client::new(env, asset_out);
+        output_token.transfer(&env.current_contract_address(), recipient, &current_amount);
 
         env.events().publish(
-            (Symbol::new(&env, "SwapExecuted"), caller),
+            (Symbol::new(env, "SwapExecuted"), caller.clone()),
             (amount_in, current_amount),
         );
 
@@ -744,3 +1030,6 @@ mod tests {
         assert_eq!(pool.reserve(&other_asset), 0);
     }
 }
+
+#[cfg(test)]
+mod test;

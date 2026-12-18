@@ -6,6 +6,7 @@ import { transactionTotal, transactionErrorsTotal } from "../../utils/metrics";
 import { AssetService, getConfiguredPaymentAsset } from "./assetService";
 import { sanctionService } from "../sanctionService";
 import { resolveToBaseAddress } from "../../stellar/muxed";
+import { routeRefundPayment } from "../../stellar/payments";
 import { assertStrictStellarGAddress } from "../../utils/stellarAddressValidator";
 import { getChannelPool } from "../channelPool";
 
@@ -26,12 +27,111 @@ export interface TransactionHistoryResult {
   cursor: string | null;
 }
 
+/**
+ * Detects if a Horizon submission error indicates an out-of-sync or bad sequence number (tx_bad_seq).
+ */
+export function isBadSequenceError(error: any): boolean {
+  if (!error) return false;
+
+  const txResult =
+    error.response?.data?.extras?.result_codes?.transaction ||
+    error.extras?.result_codes?.transaction ||
+    error.result_codes?.transaction;
+
+  if (txResult === "tx_bad_seq") return true;
+
+  const status = error.response?.status || error.status;
+  const title = String(error.response?.data?.title || error.title || "");
+  const detail = String(error.response?.data?.detail || error.detail || "");
+  const message = String(error.message || "");
+
+  if (
+    message.includes("tx_bad_seq") ||
+    message.includes("bad sequence") ||
+    message.includes("sequence number out of sync") ||
+    message.includes("bad_seq") ||
+    title.includes("tx_bad_seq") ||
+    detail.includes("tx_bad_seq")
+  ) {
+    return true;
+  }
+
+  const opResults =
+    error.response?.data?.extras?.result_codes?.operations ||
+    error.extras?.result_codes?.operations ||
+    [];
+  if (Array.isArray(opResults) && opResults.includes("op_bad_seq")) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * In-memory sequence lock and sequence tracking manager to serialize
+ * concurrent submissions and recover from sequence gaps.
+ */
+export class SequenceLockManager {
+  private queueMap: Map<string, Array<{ resolve: () => void }>> = new Map();
+  private isLockedMap: Map<string, boolean> = new Map();
+  private trackedSequences: Map<string, string> = new Map();
+
+  async acquireLock(accountId: string): Promise<() => void> {
+    if (!this.queueMap.has(accountId)) {
+      this.queueMap.set(accountId, []);
+    }
+
+    if (this.isLockedMap.get(accountId)) {
+      await new Promise<void>((resolve) => {
+        this.queueMap.get(accountId)!.push({ resolve });
+      });
+    }
+
+    this.isLockedMap.set(accountId, true);
+
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const queue = this.queueMap.get(accountId);
+      if (queue && queue.length > 0) {
+        const next = queue.shift()!;
+        next.resolve();
+      } else {
+        this.isLockedMap.set(accountId, false);
+      }
+    };
+  }
+
+  async withLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+    const release = await this.acquireLock(accountId);
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  getTrackedSequence(accountId: string): string | undefined {
+    return this.trackedSequences.get(accountId);
+  }
+
+  setTrackedSequence(accountId: string, sequence: string): void {
+    this.trackedSequences.set(accountId, sequence);
+  }
+
+  clearTrackedSequence(accountId: string): void {
+    this.trackedSequences.delete(accountId);
+  }
+}
+
 export class StellarService {
   private server: StellarSdk.Horizon.Server;
   private issuerKeypair: StellarSdk.Keypair | null = null;
   private feePayerKeypair: StellarSdk.Keypair | null = null;
   private isMockMode: boolean = false;
   private assetService = new AssetService();
+  public sequenceLockManager = new SequenceLockManager();
 
   // Simple in-memory cache for recent transaction history results
   private historyCache: Map<
@@ -84,7 +184,9 @@ export class StellarService {
     try {
       if (this.isMockMode) return 100;
       const feeStats = await this.server.feeStats();
-      return Number(feeStats.fee_charged?.p90 || feeStats.last_ledger_base_fee || 100);
+      return Number(
+        feeStats.fee_charged?.p90 || feeStats.last_ledger_base_fee || 100,
+      );
     } catch {
       try {
         return await this.server.fetchBaseFee();
@@ -108,7 +210,10 @@ export class StellarService {
       let timeoutId: NodeJS.Timeout;
       const callPromise = this.server.fetchBaseFee();
       const timeoutPromise = new Promise((_, reject) => {
-        timeoutId = setTimeout(() => reject(new Error("Horizon ping timeout")), timeoutMs);
+        timeoutId = setTimeout(
+          () => reject(new Error("Horizon ping timeout")),
+          timeoutMs,
+        );
       });
 
       await Promise.race([callPromise, timeoutPromise]);
@@ -167,6 +272,94 @@ export class StellarService {
   }
 
   /**
+   * Submits a transaction with automated sequence number gap recovery and lock serialization.
+   * If Horizon responds with a bad sequence error (tx_bad_seq / 400),
+   * automatically reloads account sequence from Horizon, rebuilds transaction, and retries.
+   */
+  async submitWithSequenceRecovery(
+    sourcePublicKey: string,
+    buildAndSign: (
+      account: StellarSdk.Account | StellarSdk.Horizon.AccountResponse,
+    ) => Promise<StellarSdk.Transaction | StellarSdk.FeeBumpTransaction>,
+    options: {
+      maxRetries?: number;
+      retryDelayMs?: number;
+      initialAccount?: StellarSdk.Account | StellarSdk.Horizon.AccountResponse;
+    } = {},
+  ): Promise<StellarSdk.Horizon.HorizonApi.SubmitTransactionResponse> {
+    const maxRetries = options.maxRetries ?? 3;
+    const retryDelayMs = options.retryDelayMs ?? 50;
+
+    return this.sequenceLockManager.withLock(sourcePublicKey, async () => {
+      let lastError: any = null;
+
+      for (let attempt = 0; attempt <= maxRetries; attempt++) {
+        try {
+          let account: StellarSdk.Account | StellarSdk.Horizon.AccountResponse;
+          if (attempt === 0 && options.initialAccount) {
+            account = options.initialAccount;
+          } else {
+            account = await this.server.loadAccount(sourcePublicKey);
+          }
+
+          const rawSeq =
+            (account as any).sequence ||
+            (typeof (account as any).sequenceNumber === "function"
+              ? (account as any).sequenceNumber()
+              : undefined);
+          if (rawSeq) {
+            this.sequenceLockManager.setTrackedSequence(
+              sourcePublicKey,
+              rawSeq,
+            );
+          }
+
+          const transaction = await buildAndSign(account);
+          const response = await this.server.submitTransaction(transaction);
+
+          if (rawSeq) {
+            try {
+              const nextSeq = (BigInt(rawSeq) + 1n).toString();
+              this.sequenceLockManager.setTrackedSequence(
+                sourcePublicKey,
+                nextSeq,
+              );
+            } catch {
+              // ignore BigInt error
+            }
+          }
+
+          return response;
+        } catch (error: any) {
+          lastError = error;
+          if (isBadSequenceError(error) && attempt < maxRetries) {
+            logger.warn(
+              {
+                sourcePublicKey,
+                attempt: attempt + 1,
+                maxRetries,
+                error: error.message,
+              },
+              "[StellarService] Sequence out-of-sync error (tx_bad_seq) detected on Horizon submission. Refreshing sequence from Horizon and retrying...",
+            );
+
+            this.sequenceLockManager.clearTrackedSequence(sourcePublicKey);
+
+            if (retryDelayMs > 0) {
+              await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+            }
+            continue;
+          }
+
+          throw error;
+        }
+      }
+
+      throw lastError;
+    });
+  }
+
+  /**
    * Creates a new account on the Stellar network.
    * Verifies minimum deposit and funding bounds.
    */
@@ -196,26 +389,27 @@ export class StellarService {
     }
 
     try {
-      const account = await this.server.loadAccount(
-        this.issuerKeypair.publicKey(),
-      );
       const baseFee = await this.getNetworkBaseFee();
+      const response = await this.submitWithSequenceRecovery(
+        this.issuerKeypair.publicKey(),
+        async (sourceAccount) => {
+          const transaction = new StellarSdk.TransactionBuilder(sourceAccount, {
+            fee: baseFee.toString(),
+            networkPassphrase: getNetworkPassphrase(),
+          })
+            .addOperation(
+              StellarSdk.Operation.createAccount({
+                destination: newAccountAddress,
+                startingBalance: startingBalance,
+              }),
+            )
+            .setTimeout(30)
+            .build();
 
-      const transaction = new StellarSdk.TransactionBuilder(account, {
-        fee: baseFee.toString(),
-        networkPassphrase: getNetworkPassphrase(),
-      })
-        .addOperation(
-          StellarSdk.Operation.createAccount({
-            destination: newAccountAddress,
-            startingBalance: startingBalance,
-          }),
-        )
-        .setTimeout(30)
-        .build();
-
-      transaction.sign(this.issuerKeypair);
-      const response = await this.server.submitTransaction(transaction);
+          transaction.sign(this.issuerKeypair!);
+          return transaction;
+        },
+      );
 
       console.log("Stellar account creation successful", {
         hash: response.hash,
@@ -238,6 +432,7 @@ export class StellarService {
   ): Promise<{
     hash?: string;
     submittedAt?: Date;
+    envelope?: string;
   }> {
     try {
       // Resolve destination address (handle both G and M addresses)
@@ -257,27 +452,27 @@ export class StellarService {
 
       // If address-based screening is preferred, use checkPartiesByAddress
       // This resolves muxed accounts and screens by the base address
-      if (this.issuerKeypair) {
-        const senderAddress = this.issuerKeypair.publicKey();
-        try {
-          await sanctionService.checkPartiesByAddress(
-            senderAddress,
-            resolvedDestinationAddress,
-            senderName,
-            receiverName,
-          );
-        } catch (error) {
-          // If it's a SanctionScreeningError, re-throw it
-          if (
-            error instanceof Error &&
-            error.name === "SanctionScreeningError"
-          ) {
-            throw error;
-          }
-          // Log other errors but don't fail if address validation fails
-          // (this maintains backward compatibility)
-          console.warn("Address-based sanction screening warning:", error);
+      const senderAddress = this.issuerKeypair
+        ? this.issuerKeypair.publicKey()
+        : "G_SENDER_MOCK";
+      try {
+        await sanctionService.checkPartiesByAddress(
+          senderAddress,
+          resolvedDestinationAddress,
+          senderName,
+          receiverName,
+        );
+      } catch (error) {
+        // If it's a SanctionScreeningError, re-throw it
+        if (
+          error instanceof Error &&
+          (error.name === "SanctionScreeningError" || (error as any).party)
+        ) {
+          throw error;
         }
+        // Log other errors but don't fail if address validation fails
+        // (this maintains backward compatibility)
+        console.warn("Address-based sanction screening warning:", error);
       }
 
       // MOCK MODE (no crash)
@@ -313,10 +508,9 @@ export class StellarService {
 
       const issuerKeypair = this.issuerKeypair;
       const baseFee = await this.getNetworkBaseFee();
+      let submittedEnvelope: string | undefined;
 
-      // Builds, signs and submits the payment with `source` as the
-      // transaction source. The payment operation always debits the issuer.
-      const submitFrom = async (
+      const buildTx = async (
         source: StellarSdk.Account | StellarSdk.Horizon.AccountResponse,
         channelKeypair?: StellarSdk.Keypair,
       ) => {
@@ -340,10 +534,25 @@ export class StellarService {
         transaction.sign(issuerKeypair);
         if (channelKeypair) transaction.sign(channelKeypair);
 
-        // Check if fee bumping is requested
-        return useFeeBump
-          ? this.submitFeeBumpTransaction(transaction)
-          : this.server.submitTransaction(transaction);
+        if (useFeeBump) {
+          if (!this.feePayerKeypair) {
+            throw new Error("Fee payer keypair not configured");
+          }
+          const bumpBase = await this.getNetworkBaseFee();
+          const feeBumpTx =
+            StellarSdk.TransactionBuilder.buildFeeBumpTransaction(
+              this.feePayerKeypair,
+              (parseInt(transaction.fee) + bumpBase).toString(),
+              transaction,
+              getNetworkPassphrase(),
+            );
+          feeBumpTx.sign(this.feePayerKeypair);
+          submittedEnvelope = feeBumpTx.toEnvelope().toXDR("base64");
+          return feeBumpTx;
+        }
+
+        submittedEnvelope = transaction.toEnvelope().toXDR("base64");
+        return transaction;
       };
 
       // With a channel pool, each payment uses its own leased channel's
@@ -352,10 +561,15 @@ export class StellarService {
       const channelPool = getChannelPool();
       const response = channelPool
         ? await channelPool.withChannel((lease) =>
-            submitFrom(lease.account, lease.keypair),
+            this.submitWithSequenceRecovery(
+              lease.keypair.publicKey(),
+              (freshAccount) => buildTx(freshAccount, lease.keypair),
+              { initialAccount: lease.account },
+            ),
           )
-        : await submitFrom(
-            await this.server.loadAccount(issuerKeypair.publicKey()),
+        : await this.submitWithSequenceRecovery(
+            issuerKeypair.publicKey(),
+            (freshAccount) => buildTx(freshAccount),
           );
 
       console.log("Stellar payment successful", {
@@ -372,6 +586,7 @@ export class StellarService {
       return {
         hash: response.hash,
         submittedAt: new Date(),
+        envelope: submittedEnvelope,
       };
     } catch (error) {
       transactionTotal.inc({
@@ -388,6 +603,44 @@ export class StellarService {
 
       throw error;
     }
+  }
+
+  async sendRefundPayment(
+    destinationAddress: string,
+    amount: string,
+    senderName?: string,
+    receiverName?: string,
+    useFeeBump = true,
+    memo?: StellarSdk.Memo,
+  ): Promise<{
+    hash?: string;
+    submittedAt?: Date;
+    envelope?: string;
+    method: "payment" | "claimable_balance";
+  }> {
+    const destination = resolveToBaseAddress(destinationAddress);
+    const sendPayment = () =>
+      this.sendPayment(
+        destination,
+        amount,
+        senderName,
+        receiverName,
+        useFeeBump,
+        memo,
+      );
+
+    if (!this.issuerKeypair) {
+      return { ...(await sendPayment()), method: "payment" };
+    }
+
+    return routeRefundPayment({
+      sourceKeypair: this.issuerKeypair,
+      destination,
+      asset: getConfiguredPaymentAsset(),
+      amount,
+      memo,
+      sendPayment,
+    });
   }
 
   async getBalance(address: string): Promise<string> {
@@ -534,8 +787,7 @@ export class StellarService {
       })
         .addOperation(
           StellarSdk.Operation.setOptions({
-            setFlags:
-              StellarSdk.xdr.AccountFlags.authClawbackEnabledFlag.value,
+            setFlags: StellarSdk.xdr.AccountFlags.authClawbackEnabledFlag.value,
           }),
         )
         .setTimeout(30)

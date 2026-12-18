@@ -165,7 +165,7 @@ var parserPool = sync.Pool{
 
 ```bash
 # Check memory metrics
-curl http://localhost:3002/metrics | jq .memory
+curl http://localhost:3002/debug/memory | jq .memory
 
 # Generate heap profile
 curl http://localhost:3002/pprof?profile=heap > heap.prof

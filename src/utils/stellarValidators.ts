@@ -23,6 +23,10 @@ export function validateMemo(memoType: string | undefined, memoValue: unknown): 
     return { valid: true };
   }
 
+  if (typeof memoType !== "string") {
+    return { valid: false, error: "Memo type must be a string" };
+  }
+
   const normalizedType = memoType.toLowerCase();
 
   if (normalizedType === "text") {

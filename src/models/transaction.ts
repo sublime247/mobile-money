@@ -1,9 +1,12 @@
+import { getCurrentCorrelationId } from "../middleware/correlationId";
 import { queryRead, queryWrite } from "../config/database";
 import { generateReferenceNumber } from "../utils/referenceGenerator";
 import { encrypt, decrypt } from "../utils/encryption";
+import logger from "../utils/logger";
 import { WebSocketManager } from "../websocket";
 import { getRedisPubSub } from "../graphql/redisPubSub";
 import { CachedTransactionInvalidation } from "../services/cachedTransactionService";
+import { publishTransactionEvent } from "../services/transactionEventStream";
 import {
   SubscriptionChannels,
   transactionChannel,
@@ -19,6 +22,11 @@ export enum TransactionStatus {
   Failed = "failed",
   Cancelled = "cancelled",
   Review = "review",
+  /**
+   * Held before provider dispatch by AML velocity monitoring until a
+   * compliance officer releases (back to Pending) or rejects (Cancelled) it.
+   */
+  PendingReview = "pending_review",
   Dispute = "dispute",
   Reversed = "reversed",
   ClawedBack = "clawed_back",
@@ -94,7 +102,7 @@ const MAX_TAGS = 10;
 const TAG_REGEX = /^[a-z0-9-]+$/;
 const MAX_METADATA_BYTES = 10240;
 
-const TRANSACTION_SELECT_COLUMNS = `
+export const TRANSACTION_SELECT_COLUMNS = `
   id,
   reference_number AS "referenceNumber",
   provider_reference AS "providerReference",
@@ -258,6 +266,7 @@ export interface BalanceStatisticsRow {
 }
 
 export interface StatusUpdateRow {
+  correlation_id?: string | null;
   user_id?: string | null;
   provider?: string | null;
   reference_number?: string | null;
@@ -275,7 +284,14 @@ export const ALLOWED_STATUS_TRANSITIONS: Record<
     TransactionStatus.Failed,
     TransactionStatus.Cancelled,
     TransactionStatus.Review,
+    TransactionStatus.PendingReview,
     TransactionStatus.Expired,
+  ],
+  [TransactionStatus.PendingReview]: [
+    TransactionStatus.PendingReview,
+    TransactionStatus.Pending,
+    TransactionStatus.Cancelled,
+    TransactionStatus.Failed,
   ],
   [TransactionStatus.Processing]: [
     TransactionStatus.Processing,
@@ -303,9 +319,7 @@ export const ALLOWED_STATUS_TRANSITIONS: Record<
     TransactionStatus.Failed,
     TransactionStatus.Review,
   ],
-  [TransactionStatus.Cancelled]: [
-    TransactionStatus.Cancelled,
-  ],
+  [TransactionStatus.Cancelled]: [TransactionStatus.Cancelled],
   [TransactionStatus.Dispute]: [
     TransactionStatus.Dispute,
     TransactionStatus.Completed,
@@ -313,12 +327,8 @@ export const ALLOWED_STATUS_TRANSITIONS: Record<
     TransactionStatus.ClawedBack,
     TransactionStatus.Failed,
   ],
-  [TransactionStatus.Reversed]: [
-    TransactionStatus.Reversed,
-  ],
-  [TransactionStatus.ClawedBack]: [
-    TransactionStatus.ClawedBack,
-  ],
+  [TransactionStatus.Reversed]: [TransactionStatus.Reversed],
+  [TransactionStatus.ClawedBack]: [TransactionStatus.ClawedBack],
   [TransactionStatus.Expired]: [
     TransactionStatus.Expired,
     TransactionStatus.Failed,
@@ -326,7 +336,7 @@ export const ALLOWED_STATUS_TRANSITIONS: Record<
 };
 
 export class TransactionModel {
-  private buildListWhere(
+  buildListWhere(
     startDate?: string,
     endDate?: string,
     filters: TransactionListFilters = {},
@@ -389,15 +399,16 @@ export class TransactionModel {
     validateTags(data.tags ?? []);
     const metadata = validateMetadata(data.metadata);
     const ref = await generateReferenceNumber();
+    const correlationId = getCurrentCorrelationId() ?? null;
 
     const result = await queryWrite<TransactionRow>(
       `INSERT INTO transactions (
         reference_number, provider_reference, type, amount, currency,
         original_amount, converted_amount, phone_number, provider,
         stellar_address, status, tags, notes, user_id,
-        idempotency_key, idempotency_expires_at, metadata, location_metadata
+        idempotency_key, idempotency_expires_at, metadata, location_metadata, correlation_id
       ) VALUES (
-        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18
+        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19
       ) RETURNING *`,
       [
         ref,
@@ -418,10 +429,20 @@ export class TransactionModel {
         data.idempotencyExpiresAt ?? null,
         JSON.stringify(metadata),
         data.locationMetadata ? JSON.stringify(data.locationMetadata) : null,
+        correlationId,
       ],
     );
 
     const transaction = mapTransactionRow(result.rows[0]);
+
+    // Initial status event for SSE subscribers watching the transaction.
+    publishTransactionEvent({
+      transactionId: transaction.id,
+      userId: data.userId ?? undefined,
+      status: transaction.status,
+      correlation_id: correlationId,
+      timestamp: new Date(transaction.createdAt).getTime(),
+    });
 
     // Invalidate caches after successful transaction creation.
     if (data.userId) {
@@ -471,6 +492,28 @@ export class TransactionModel {
     return mapTransactionRow(res.rows[0]);
   }
 
+  /**
+   * Fetch multiple transactions by ID in a single query, for callers
+   * reconciling a batch of transactions (e.g. `POST
+   * /transactions/batch-status`) without issuing one round trip per ID.
+   * IDs with no matching transaction are simply absent from the result —
+   * callers that need a per-ID outcome diff the input against the result.
+   */
+  async findByIds(ids: string[], userId?: string): Promise<Transaction[]> {
+    if (!ids.length) return [];
+
+    let q = `SELECT ${TRANSACTION_SELECT_COLUMNS} FROM transactions WHERE id = ANY($1)`;
+    const params: (string[] | string)[] = [ids];
+
+    if (userId) {
+      q += ` AND user_id=$2`;
+      params.push(userId);
+    }
+
+    const res = await queryRead<TransactionRow>(q, params);
+    return res.rows.map(mapTransactionRow).filter((t): t is Transaction => t !== null);
+  }
+
   async updateStatus(
     id: string,
     status: TransactionStatus,
@@ -495,7 +538,7 @@ export class TransactionModel {
       params.push(userId);
     }
 
-    q += ` RETURNING user_id, provider, reference_number, updated_at`;
+    q += ` RETURNING user_id, provider, reference_number, updated_at, correlation_id`;
 
     const res = await queryWrite<StatusUpdateRow>(q, params);
     if (!res.rowCount) return false;
@@ -534,6 +577,17 @@ export class TransactionModel {
       });
     }
 
+    // ── Publish to the SSE transaction stream ───────────────────────────
+    // Buffered in the replay ring buffer so clients reconnecting with
+    // Last-Event-ID still receive status changes made while offline.
+    publishTransactionEvent({
+      transactionId: id,
+      userId: row.user_id ?? undefined,
+      status,
+      correlation_id: row.correlation_id ?? null,
+      timestamp: new Date(row.updated_at ?? Date.now()).getTime(),
+    });
+
     // ── Publish GraphQL subscription event ──────────────────────────────
     // Publish to both the per-transaction channel (targeted) and the
     // broadcast channel (for clients watching all transactions).
@@ -549,18 +603,26 @@ export class TransactionModel {
 
       await pubsub.publish(transactionChannel(id), payload);
       await pubsub.publish(SubscriptionChannels.TRANSACTION_UPDATED, payload);
+    } catch (pubsubErr) {
+      logger.warn("Failed to publish GraphQL status update", {
+        transactionId: id,
+        error: pubsubErr,
+      });
+    }
 
+    try {
       const ws = WebSocketManager.getInstance();
       await ws?.broadcastTransactionUpdate({
         id,
         status,
         userId: row.user_id,
+        correlationId: row.correlation_id,
       });
-    } catch (pubsubErr) {
-      console.warn(
-        "[transaction] Failed to publish status update events",
-        pubsubErr,
-      );
+    } catch (error) {
+      logger.warn("Failed to publish WebSocket status update", {
+        transactionId: id,
+        error,
+      });
     }
 
     return true;
@@ -782,6 +844,35 @@ export class TransactionModel {
       `SELECT ${TRANSACTION_SELECT_COLUMNS}
        FROM transactions
        WHERE reference_number = $1
+       LIMIT 1`,
+      [trimmed],
+    );
+
+    return mapTransactionRow(result.rows[0]);
+  }
+
+  /**
+   * Looks up a transaction by the provider's own reference (e.g. an M-Pesa
+   * B2C `ConversationID`/`OriginatorConversationID`, stored on initiation as
+   * `providerReference`). Used by provider result-webhook routes that only
+   * receive the provider's identifiers, not our internal transaction id.
+   */
+  async findByProviderReference(
+    providerReference: string,
+  ): Promise<Transaction | null> {
+    if (
+      !providerReference ||
+      typeof providerReference !== "string" ||
+      !providerReference.trim()
+    ) {
+      return null;
+    }
+
+    const trimmed = providerReference.trim();
+    const result = await queryRead<TransactionRow>(
+      `SELECT ${TRANSACTION_SELECT_COLUMNS}
+       FROM transactions
+       WHERE provider_reference = $1
        LIMIT 1`,
       [trimmed],
     );

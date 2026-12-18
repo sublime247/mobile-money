@@ -14,8 +14,6 @@ DROP FUNCTION IF EXISTS create_monthly_log_partition(TIMESTAMP WITH TIME ZONE);
 -- Detach the legacy table from the partitioned parent
 ALTER TABLE transaction_logs DETACH PARTITION transaction_logs_legacy;
 
--- Drop the partitioned parent
+-- Drop the partitioned parent and legacy table (created by 20260723_partition_logs.sql)
 DROP TABLE IF EXISTS transaction_logs;
-
--- Restore the original table name
-ALTER TABLE IF EXISTS transaction_logs_legacy RENAME TO transaction_logs;
+DROP TABLE IF EXISTS transaction_logs_legacy;

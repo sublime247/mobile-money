@@ -1,10 +1,23 @@
 import * as StellarSdk from "@stellar/stellar-sdk";
 import logger from "../utils/logger";
 import {
+  horizonCircuitBreakerState,
+  horizonFailoverAlertsTotal,
   horizonNodeFailuresTotal,
   horizonNodeHealth,
+  horizonProbeLatencySeconds,
   horizonRequestFailoverTotal,
 } from "../utils/metrics";
+import {
+  DEFAULT_MAX_LEDGER_LAG,
+  DEFAULT_MAX_RESPONSE_MS,
+  assessNodeHealth,
+  defaultRootFetcher,
+  findTipLedger,
+  probeHorizonRoot,
+  type HorizonRootFetcher,
+  type RootProbeSample,
+} from "./horizonHealthChecker";
 
 /**
  * Horizon client rotation & automated failover.
@@ -19,6 +32,12 @@ import {
  * …) and builder chains (`server.transactions().forAccount(id).call()`) are
  * recorded and replayed against the next healthy node when the active one fails,
  * so existing call sites get failover without any code changes.
+ *
+ * Active probes check each node's root endpoint for latency and ledger lag
+ * (see `horizonHealthChecker.ts`). A node that is slow or more than
+ * `maxLedgerLag` ledgers behind the pool tip is removed from the preferred
+ * rotation until a later probe passes. Traffic only reaches such a node when
+ * no preferred node is available.
  */
 
 // Server methods that perform network I/O directly and should be retried.
@@ -53,19 +72,80 @@ const BUILDER_METHODS = new Set<string>([
   "paths",
 ]);
 
-interface HorizonNode {
+export type CircuitState = "closed" | "open" | "half_open";
+
+export class NodeCircuitBreaker {
+  failures = 0;
+  downUntil = 0;
+  state: CircuitState = "closed";
+
+  constructor(
+    readonly threshold = 3,
+    readonly cooldownMs = 30_000,
+  ) {}
+
+  isDown(now = Date.now()): boolean {
+    if (this.state === "closed") return false;
+    if (now >= this.downUntil) {
+      this.state = "half_open";
+      return false;
+    }
+    return true;
+  }
+
+  recordFailure(now = Date.now()): boolean {
+    this.failures += 1;
+    if (this.failures < this.threshold) return false;
+
+    const wasOpen = this.state === "open" && this.downUntil > now;
+    this.state = "open";
+    this.downUntil = now + this.cooldownMs;
+    return !wasOpen;
+  }
+
+  recordSuccess(): void {
+    this.failures = 0;
+    this.downUntil = 0;
+    this.state = "closed";
+  }
+}
+
+export interface HorizonNode {
   url: string;
   server: StellarSdk.Horizon.Server;
-  consecutiveFailures: number;
-  /** Epoch ms before which the node is considered down (cooldown). */
-  downUntil: number;
+  breaker: NodeCircuitBreaker;
+  /** False while the latest probe judged the node slow or lagging. */
+  probeHealthy: boolean;
 }
+
+export interface HealthProbeResult {
+  node: string;
+  ok: boolean;
+  latencyMs: number;
+  status?: number;
+  ledger?: number;
+  ledgerLag?: number;
+  error?: string;
+}
+
+/** Transport used by health probes. Same shape as {@link HorizonRootFetcher}. */
+export type HorizonHealthProbe = HorizonRootFetcher;
 
 export interface HorizonPoolConfig {
   /** Consecutive failover-eligible failures before a node is taken out of rotation. */
   maxConsecutiveFailures: number;
   /** How long (ms) a node stays out of rotation after being marked down. */
   cooldownMs: number;
+  /** How often active health probes run. */
+  probeIntervalMs: number;
+  /** A probe slower than this (ms) marks the node unhealthy. */
+  latencyThresholdMs: number;
+  /** A node more than this many ledgers behind the tip is marked unhealthy. */
+  maxLedgerLag: number;
+  /** Timeout applied to an individual probe request. */
+  probeTimeoutMs: number;
+  /** Overridable probe transport (used by tests). */
+  probe?: HorizonHealthProbe;
 }
 
 const DEFAULT_CONFIG: HorizonPoolConfig = {
@@ -74,6 +154,22 @@ const DEFAULT_CONFIG: HorizonPoolConfig = {
     10,
   ),
   cooldownMs: parseInt(process.env.HORIZON_COOLDOWN_MS || "30000", 10),
+  probeIntervalMs: parseInt(
+    process.env.HORIZON_PROBE_INTERVAL_MS || "15000",
+    10,
+  ),
+  latencyThresholdMs: parseInt(
+    process.env.HORIZON_LATENCY_THRESHOLD_MS || String(DEFAULT_MAX_RESPONSE_MS),
+    10,
+  ),
+  maxLedgerLag: parseInt(
+    process.env.HORIZON_MAX_LEDGER_LAG || String(DEFAULT_MAX_LEDGER_LAG),
+    10,
+  ),
+  probeTimeoutMs: parseInt(
+    process.env.HORIZON_PROBE_TIMEOUT_MS || String(DEFAULT_MAX_RESPONSE_MS),
+    10,
+  ),
 };
 
 /**
@@ -134,6 +230,8 @@ export class HorizonPool {
   private cursor = 0;
   /** Cached transparent-failover proxy. */
   private proxy: StellarSdk.Horizon.Server | null = null;
+  private probeTimer: NodeJS.Timeout | null = null;
+  private probeInFlight: Promise<HealthProbeResult[]> | null = null;
 
   constructor(urls: string[], config: Partial<HorizonPoolConfig> = {}) {
     if (urls.length === 0) {
@@ -145,12 +243,16 @@ export class HorizonPool {
       server: new StellarSdk.Horizon.Server(url, {
         allowHttp: url.startsWith("http://") || process.env.NODE_ENV === "test",
       }),
-      consecutiveFailures: 0,
-      downUntil: 0,
+      breaker: new NodeCircuitBreaker(
+        this.config.maxConsecutiveFailures,
+        this.config.cooldownMs,
+      ),
+      probeHealthy: true,
     }));
     // Initialise health gauge so all nodes are visible in Prometheus.
     for (const node of this.nodes) {
       horizonNodeHealth.set({ node: node.url }, 1);
+      horizonCircuitBreakerState.set({ node: node.url }, 0);
     }
   }
 
@@ -160,10 +262,10 @@ export class HorizonPool {
   }
 
   /**
-   * Build the ordered list of nodes to try for one request: healthy nodes
-   * first (round-robin starting at the cursor), then any down nodes as a
-   * last resort so the pool degrades gracefully instead of failing hard when
-   * every node is in cooldown (half-open probing).
+   * Build the ordered list of nodes to try for one request: preferred nodes
+   * first (round-robin starting at the cursor), then the rest as a last resort
+   * so the pool degrades gracefully instead of failing hard. A node is
+   * preferred when its breaker is closed and its latest probe passed.
    */
   private candidateOrder(): HorizonNode[] {
     const now = Date.now();
@@ -171,52 +273,79 @@ export class HorizonPool {
     for (let i = 0; i < this.nodes.length; i++) {
       rotated.push(this.nodes[(this.cursor + i) % this.nodes.length]);
     }
-    const healthy = rotated.filter((n) => n.downUntil <= now);
-    const down = rotated.filter((n) => n.downUntil > now);
-    return healthy.length > 0 ? [...healthy, ...down] : rotated;
+    const isPreferred = (n: HorizonNode) =>
+      n.probeHealthy && !n.breaker.isDown(now);
+    const preferred = rotated.filter(isPreferred);
+    const rest = rotated.filter((n) => !isPreferred(n));
+    return preferred.length > 0 ? [...preferred, ...rest] : rotated;
   }
 
   private markSuccess(node: HorizonNode): void {
-    if (node.consecutiveFailures > 0 || node.downUntil > 0) {
+    if (node.breaker.failures > 0 || node.breaker.downUntil > 0) {
       logger.info(
         { horizon_node: node.url },
         "Horizon node recovered, back in rotation",
       );
     }
-    node.consecutiveFailures = 0;
-    node.downUntil = 0;
+    node.breaker.recordSuccess();
     horizonNodeHealth.set({ node: node.url }, 1);
+    horizonCircuitBreakerState.set({ node: node.url }, 0);
   }
 
   private markFailure(
     node: HorizonNode,
     operation: string,
     error: unknown,
-  ): void {
-    node.consecutiveFailures += 1;
-    const errorType = classifyError(error);
+    errorTypeOverride?: string,
+  ): boolean {
+    const errorType = errorTypeOverride ?? classifyError(error);
     horizonNodeFailuresTotal.inc({ node: node.url, error_type: errorType });
 
-    const willDisable =
-      node.consecutiveFailures >= this.config.maxConsecutiveFailures;
-    if (willDisable) {
-      node.downUntil = Date.now() + this.config.cooldownMs;
-      horizonNodeHealth.set({ node: node.url }, 0);
-    }
+    const tripped = node.breaker.recordFailure();
 
     logger.warn(
       {
         horizon_node: node.url,
         operation,
         error_type: errorType,
-        consecutive_failures: node.consecutiveFailures,
-        disabled: willDisable,
-        cooldown_ms: willDisable ? this.config.cooldownMs : undefined,
+        consecutive_failures: node.breaker.failures,
+        disabled: tripped,
+        cooldown_ms: tripped ? this.config.cooldownMs : undefined,
         err: error instanceof Error ? error.message : String(error),
       },
-      willDisable
+      tripped
         ? "Horizon node failed and was removed from rotation"
         : "Horizon node request failed",
+    );
+
+    if (tripped) {
+      horizonNodeHealth.set({ node: node.url }, 0);
+      horizonCircuitBreakerState.set({ node: node.url }, 1);
+      this.announceFailover(node, operation, errorType);
+    }
+    return tripped;
+  }
+
+  private announceFailover(
+    failedNode: HorizonNode,
+    operation: string,
+    reason: string,
+  ): void {
+    const next = this.candidateOrder().find((node) => node !== failedNode);
+    horizonFailoverAlertsTotal.inc(
+      { from_node: failedNode.url, to_node: next?.url ?? "none" },
+      1,
+    );
+    logger.warn(
+      {
+        event: "horizon_failover",
+        operation,
+        from_node: failedNode.url,
+        to_node: next?.url ?? null,
+        reason,
+        consecutive_failures: failedNode.breaker.failures,
+      },
+      "Horizon failover: switching traffic to a healthy node",
     );
   }
 
@@ -278,6 +407,132 @@ export class HorizonPool {
   /** The currently-preferred underlying server (for streaming / passthrough). */
   getActiveServer(): StellarSdk.Horizon.Server {
     return this.candidateOrder()[0].server;
+  }
+
+  private sampleNode(node: HorizonNode): Promise<RootProbeSample> {
+    return probeHorizonRoot(
+      node.url,
+      this.config.probeTimeoutMs,
+      this.config.probe ?? defaultRootFetcher,
+    );
+  }
+
+  /**
+   * Probe one node. Without `tipLedger` the node is only checked for latency
+   * and its own ledger is treated as the tip, so no lag is charged.
+   */
+  async probeNode(
+    node: HorizonNode,
+    tipLedger?: number,
+  ): Promise<HealthProbeResult> {
+    const sample = await this.sampleNode(node);
+    return this.applyProbe(node, sample, tipLedger);
+  }
+
+  /** Judge a probe sample and update the node's routing state. */
+  private applyProbe(
+    node: HorizonNode,
+    sample: RootProbeSample,
+    tipLedger: number | undefined,
+  ): HealthProbeResult {
+    const assessment = assessNodeHealth(sample, tipLedger, {
+      maxResponseMs: this.config.latencyThresholdMs,
+      maxLedgerLag: this.config.maxLedgerLag,
+    });
+
+    horizonProbeLatencySeconds.observe(
+      { node: node.url, status: assessment.healthy ? "success" : "failure" },
+      sample.latencyMs / 1000,
+    );
+
+    if (assessment.healthy) {
+      node.probeHealthy = true;
+      this.markSuccess(node);
+    } else {
+      node.probeHealthy = false;
+      horizonNodeHealth.set({ node: node.url }, 0);
+      const reason = assessment.reason ?? "network";
+      if (reason === "latency" || reason === "ledger_lag") {
+        // Reachable but degraded: move traffic away without spending the
+        // circuit-breaker budget that tracks hard failures.
+        horizonNodeFailuresTotal.inc({ node: node.url, error_type: reason });
+        logger.warn(
+          {
+            horizon_node: node.url,
+            reason,
+            latency_ms: sample.latencyMs,
+            ledger_lag: assessment.ledgerLag,
+            tip_ledger: tipLedger,
+          },
+          "Horizon node degraded, removed from preferred rotation",
+        );
+      } else {
+        this.markFailure(
+          node,
+          "health_probe",
+          new Error(sample.error ?? reason),
+          reason,
+        );
+      }
+    }
+
+    return {
+      node: node.url,
+      ok: assessment.healthy,
+      latencyMs: sample.latencyMs,
+      status: sample.status,
+      ledger: sample.ledger,
+      ledgerLag: assessment.ledgerLag,
+      error: assessment.healthy
+        ? undefined
+        : (sample.error ?? assessment.reason),
+    };
+  }
+
+  async runHealthProbeCycle(): Promise<HealthProbeResult[]> {
+    if (this.probeInFlight) return this.probeInFlight;
+    this.probeInFlight = Promise.all(
+      this.nodes.map((node) => this.sampleNode(node)),
+    )
+      .then((samples) => {
+        // The tip is the highest ledger any node reported this cycle.
+        const tip = findTipLedger(samples);
+        const results = this.nodes.map((node, i) =>
+          this.applyProbe(node, samples[i], tip),
+        );
+        logger.debug(
+          {
+            horizon_nodes: results.map((result) => ({
+              node: result.node,
+              ok: result.ok,
+              latency_ms: result.latencyMs,
+              ledger_lag: result.ledgerLag,
+            })),
+          },
+          "Horizon health probe cycle complete",
+        );
+        return results;
+      })
+      .finally(() => {
+        this.probeInFlight = null;
+      });
+    return this.probeInFlight;
+  }
+
+  startHealthProbes(): void {
+    if (this.probeTimer) return;
+    void this.runHealthProbeCycle();
+    this.probeTimer = setInterval(() => {
+      void this.runHealthProbeCycle();
+    }, this.config.probeIntervalMs);
+    this.probeTimer.unref?.();
+  }
+
+  stopHealthProbes(): void {
+    if (this.probeTimer) {
+      clearInterval(this.probeTimer);
+      this.probeTimer = null;
+    }
   }
 
   /**

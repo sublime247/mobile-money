@@ -94,22 +94,20 @@ FROM node:24-alpine AS production
 RUN apk upgrade --no-cache
 
 ENV NODE_ENV=production
-
-# Non-root user for least-privilege execution
-RUN addgroup -g 1001 -S nodejs && \
-    adduser  -S nodejs -u 1001 -G nodejs
+# The only scratch space needed with a read-only root filesystem
+ENV TMPDIR=/tmp
 
 WORKDIR /app
 
 # Copy pruned production node_modules from deps stage
-COPY --from=deps    --chown=nodejs:nodejs /app/node_modules   ./node_modules
+COPY --from=deps    --chown=node:node /app/node_modules   ./node_modules
 
 # Copy compiled application from builder stage
-COPY --from=builder --chown=nodejs:nodejs /app/dist           ./dist
+COPY --from=builder --chown=node:node /app/dist           ./dist
 
 # Copy runtime assets
-COPY --from=builder --chown=nodejs:nodejs /app/package.json   ./package.json
-COPY --chown=nodejs:nodejs                public               ./public
+COPY --from=builder --chown=node:node /app/package.json   ./package.json
+COPY --chown=node:node                public               ./public
 
 # Remove the package managers bundled with the node base image —
 # the container only needs `node` at runtime.
@@ -122,11 +120,20 @@ RUN rm -rf \
       /usr/local/bin/yarnpkg
 
 # Persistent log directory owned by the app user
-RUN mkdir -p /app/logs && chown nodejs:nodejs /app/logs
+RUN mkdir -p /app/logs && chown node:node /app/logs
 
-USER nodejs
+# Non-root user that ships with the base image (uid 1000)
+USER node
 
 EXPOSE 3000
+
+# Probe the lightweight /health endpoint every 30 s.
+# The container is considered healthy once it returns HTTP 200, and unhealthy
+# after 3 consecutive failures (giving the app up to 75 s to start before the
+# first check fires). curl is available on node:24-alpine.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+  CMD ["node", "-e", \
+       "require('http').get('http://localhost:3000/health', (r) => { process.exit(r.statusCode === 200 ? 0 : 1); }).on('error', () => process.exit(1));"]
 
 # Run directly with node — no npm/shell wrapper overhead
 CMD ["node", "dist/src/index.js"]

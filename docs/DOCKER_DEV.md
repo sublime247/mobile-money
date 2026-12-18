@@ -87,3 +87,26 @@ docker compose exec app npm test
 ```bash
 docker compose down
 ```
+
+## Dev stack startup order
+
+`docker compose -f docker-compose.dev.yml up` starts `app` only after `db`,
+`redis`, `maildev`, `stellar` and `provider-mock` report healthy.
+
+### Troubleshooting
+
+Check which service is holding things up:
+
+```bash
+docker compose -f docker-compose.dev.yml ps
+docker compose -f docker-compose.dev.yml logs <service>
+docker inspect --format '{{json .State.Health}}' <container>
+```
+
+| Symptom | Likely cause |
+| --- | --- |
+| `app` stays in `Created` | A dependency is still `starting` or `unhealthy`; see `ps` |
+| `stellar` is slow to turn healthy | The quickstart image needs a while on first boot (30s start period, 10 retries) |
+| `provider-mock` unhealthy on first run | It runs `npm ci` before serving; wait, then check its logs |
+| `db` unhealthy after changing credentials | The old volume keeps the old ones: `down -v` (deletes local data) |
+| `port is already allocated` | Another stack or local service uses 3000, 5432, 6379 or 8000 |

@@ -6,7 +6,8 @@
  * proper authentication and that legitimate connections succeed.
  */
 
-import { createServer } from "http";
+import { createServer, Server } from "http";
+import type { Socket } from "net";
 import { WebSocket } from "ws";
 import jwt from "jsonwebtoken";
 import { WebSocketManager } from "../../websocket";
@@ -48,10 +49,16 @@ function waitForMessage(ws: WebSocket): Promise<object> {
 describe("WebSocket security penetration tests", () => {
   let manager: WebSocketManager;
   let baseUrl: string;
+  let httpServer: Server;
+  const sockets = new Set<Socket>();
 
   beforeAll((done) => {
     process.env.JWT_SECRET = TEST_SECRET;
-    const httpServer = createServer();
+    httpServer = createServer();
+    httpServer.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
     manager = new WebSocketManager(httpServer);
     httpServer.listen(TEST_PORT, done);
     baseUrl = `ws://localhost:${TEST_PORT}`;
@@ -59,6 +66,8 @@ describe("WebSocket security penetration tests", () => {
 
   afterAll(async () => {
     await manager.close();
+    sockets.forEach((socket) => socket.destroy());
+    await new Promise((resolve) => httpServer.close(resolve));
   }, 15_000);
 
   describe("AUTH-BYPASS: connections without proper credentials", () => {

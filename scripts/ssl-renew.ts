@@ -1,7 +1,24 @@
 #!/usr/bin/env tsx
+/**
+ * Validate the certificate renewal plan and alert operators.
+ *
+ * Checks each domain, lists the ones due for renewal and, outside a dry run,
+ * sends PagerDuty/Slack alerts for certificates within 14 days of expiry (see
+ * cert_check.ts for the channels). It does not issue certificates.
+ *
+ * Usage:
+ *   npx tsx scripts/ssl-renew.ts [--dry-run | --force] [--threshold N] [--domains a.com,b.io]
+ */
 
 import fs from "fs";
 import path from "path";
+import {
+  checkDomains,
+  loadConfiguredDomains,
+  logAlertOutcomes,
+  sendAlerts,
+  summarizeResults,
+} from "./cert_check";
 
 interface RenewalConfig {
   acme?: { email?: string };
@@ -33,13 +50,15 @@ function parseOptions(config: RenewalConfig): Options {
   const configuredThreshold = config.renewal?.threshold_days ?? 30;
   const threshold = Number(valueAfter("--threshold") ?? configuredThreshold);
   const domainsValue = valueAfter("--domains");
-  const domains = (
+  let domains = (
     domainsValue
       ? domainsValue.split(",")
       : (process.env.CERT_CHECK_DOMAINS?.split(",") ?? config.domains ?? [])
   )
     .map((domain) => domain.trim())
     .filter(Boolean);
+  // Fall back to the monitored domains, so both scripts cover the same list
+  if (domains.length === 0) domains = loadConfiguredDomains();
 
   if (!Number.isInteger(threshold) || threshold < 1) {
     throw new Error("--threshold must be a positive integer");
@@ -63,7 +82,7 @@ async function main(): Promise<void> {
 
   if (options.domains.length === 0 && !options.force) {
     throw new Error(
-      "No domains configured; provide --domains or set config/ssl-renewal.json domains",
+      "No domains configured; provide --domains, or list them in config/ssl-renewal.json or config/cert_domains.json",
     );
   }
 
@@ -73,7 +92,25 @@ async function main(): Promise<void> {
     `[ssl-renew] Domains: ${options.domains.join(", ") || "all configured certificates"}`,
   );
 
+  const summary = summarizeResults(
+    await checkDomains(options.domains, 3),
+    options.threshold,
+  );
+  for (const result of summary.results) {
+    const due = summary.expiringDomains.includes(result.domain);
+    console.log(
+      result.error
+        ? `[ssl-renew] ${result.domain}: could not be checked (${result.error})`
+        : `[ssl-renew] ${result.domain}: ${result.daysRemaining} days remaining${due ? ", renewal due" : ""}`,
+    );
+  }
+
   if (options.dryRun) {
+    if (summary.alertDomains.length > 0) {
+      console.log(
+        `[ssl-renew] Dry run: would alert operators about ${summary.alertDomains.join(", ")}`,
+      );
+    }
     console.log(
       "[ssl-renew] Dry run: renewal plan validated; no certificate changes made.",
     );
@@ -83,6 +120,10 @@ async function main(): Promise<void> {
       );
     return;
   }
+
+  // Before the email check: a misconfigured renewal is when operators most need
+  // to hear about an expiring certificate.
+  logAlertOutcomes("[ssl-renew]", summary, await sendAlerts(summary));
 
   if (!email) {
     throw new Error(

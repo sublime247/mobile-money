@@ -1,9 +1,10 @@
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHmac } from "crypto";
 import { NextFunction, Request, Response } from "express";
 import { getConfigValue } from "../config/appConfig";
 import { getCurrentRequestIp, logSecurityAnomaly } from "../services/logger";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "./errorHandler";
+import { safeCompare } from "../utils/safeCompare";
 
 const DEFAULT_SIGNATURE_HEADER = "x-callback-signature";
 const ALT_SIGNATURE_HEADER = "x-mtn-signature";
@@ -51,11 +52,8 @@ function verifySignature(
     ? headerValue.substring(7)
     : headerValue;
 
-  if (incoming.length !== expected.length) {
-    return false;
-  }
 
-  return timingSafeEqual(Buffer.from(incoming), Buffer.from(expected));
+  return safeCompare(incoming, expected);
 }
 
 function buildFailureEvent(

@@ -9,10 +9,17 @@
  * `MTNProvider` from this path continue to work unchanged.
  */
 
-import axios from "axios";
+import { providerHttp } from "../../providerStatus";
+import {
+  mtnPushCountry,
+  mtnPushOutcome,
+  recordUssdPushDispatch,
+  recordUssdPushOutcome,
+} from "../../../monitoring/metrics";
 import { randomUUID } from "crypto";
 import { BaseProvider, ProviderAuthConfig } from "../../providers/baseProvider";
 import { MomoAuthManager } from "../../../providers/mtn/momoAuth";
+import type { BatchPayoutItem, BatchPayoutResult } from "../mobileMoneyService";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -22,6 +29,8 @@ interface MtnTokenResponse {
 }
 import logger from "../../../utils/logger";
 import { maskPII } from "../../../utils/masking";
+
+const http = providerHttp("mtn");
 
 interface MtnBalanceResponse {
   availableBalance?: string | number;
@@ -91,19 +100,6 @@ function buildConfig(): ProviderAuthConfig & {
 
 // ─── Provider ─────────────────────────────────────────────────────────────────
 
-export interface BatchPayoutItem {
-  referenceId: string;
-  phoneNumber: string;
-  amount: string;
-}
-
-export interface BatchPayoutResult {
-  referenceId: string;
-  success: boolean;
-  error?: string;
-  providerReference?: string;
-}
-
 export class MTNProvider extends BaseProvider {
   protected readonly subscriptionKey: string;
   protected readonly environment: string;
@@ -141,7 +137,7 @@ export class MTNProvider extends BaseProvider {
 
   /** Raw token exchange; only called by the auth manager's refresh leader. */
   private async requestNewToken() {
-    const response = await axios.post<MtnTokenResponse>(
+    const response = await http.post<MtnTokenResponse>(
       `${this.baseUrl}/collection/token/`,
       undefined,
       {
@@ -168,7 +164,7 @@ export class MTNProvider extends BaseProvider {
   async getOperationalBalance() {
     try {
       const response = await this.withAuth((token) =>
-        axios.get<MtnBalanceResponse>(
+        http.get<MtnBalanceResponse>(
           `${this.baseUrl}/disbursement/v1_0/account/balance`,
           {
             headers: {
@@ -203,6 +199,15 @@ export class MTNProvider extends BaseProvider {
     }
   }
 
+  /**
+   * Query MTN MoMo disbursement float via
+   * GET /disbursement/v1_0/account/balance (#1967).
+   * Alias over getOperationalBalance for pre-flight payout checks.
+   */
+  async getAccountBalance() {
+    return this.getOperationalBalance();
+  }
+
   async requestPayment(
     phoneNumber: string,
     amount: string,
@@ -219,7 +224,7 @@ export class MTNProvider extends BaseProvider {
 
     try {
       const response = await this.withAuth((token) =>
-        axios.post(
+        http.post(
           `${this.baseUrl}/collection/v1_0/requesttopay`,
           {
             amount,
@@ -240,6 +245,7 @@ export class MTNProvider extends BaseProvider {
         ),
       );
 
+      recordUssdPushDispatch("mtn", mtnPushCountry(phoneNumber), referenceId);
       const duration = Date.now() - startTime;
       log.info(
         maskPII({ duration, status: response.status }),
@@ -323,7 +329,7 @@ export class MTNProvider extends BaseProvider {
 
       // MTN disbursement batch API endpoint
       const response = await this.withAuth((token) =>
-        axios.post(
+        http.post(
           `${this.baseUrl}/disbursement/v2_0/batch-payout`,
           {
             batchReference,
@@ -515,7 +521,7 @@ export class MTNProvider extends BaseProvider {
       let pollResponse;
       try {
         pollResponse = await this.withAuth((token) =>
-          axios.get(
+          http.get(
             `${this.baseUrl}/disbursement/v2_0/batch-payout/${encodeURIComponent(
               batchReference,
             )}`,
@@ -545,10 +551,13 @@ export class MTNProvider extends BaseProvider {
 
   async getTransactionStatus(
     referenceId: string,
-  ): Promise<{ status: "completed" | "failed" | "pending" | "unknown" }> {
+  ): Promise<{
+    status: "completed" | "failed" | "pending" | "unknown";
+    operatorCode?: string;
+  }> {
     try {
       const response = await this.withAuth((token) =>
-        axios.get(
+        http.get(
           `${this.baseUrl}/collection/v1_0/requesttopay/${encodeURIComponent(referenceId)}`,
           {
             headers: {
@@ -561,12 +570,31 @@ export class MTNProvider extends BaseProvider {
       );
 
       const providerStatus = String(response.data?.status ?? "").toUpperCase();
-      if (providerStatus === "SUCCESSFUL") return { status: "completed" };
-      if (providerStatus === "FAILED") return { status: "failed" };
-      if (providerStatus === "PENDING") return { status: "pending" };
-      return { status: "unknown" };
-    } catch {
-      return { status: "unknown" };
+      const outcome = mtnPushOutcome(providerStatus, response.data?.reason);
+      if (outcome) {
+        recordUssdPushOutcome("mtn", "unknown", referenceId, outcome, true);
+      }
+      const operatorCode =
+        response.data?.status ?? response.data?.reason ?? "STATUS_QUERY_OK";
+
+      if (providerStatus === "SUCCESSFUL" || providerStatus === "SUCCESS") {
+        return { status: "completed", operatorCode };
+      }
+      if (providerStatus === "FAILED" || providerStatus === "REJECTED") {
+        return {
+          status: "failed",
+          operatorCode: response.data?.reason || providerStatus,
+        };
+      }
+      if (providerStatus === "PENDING") {
+        return { status: "pending", operatorCode };
+      }
+      return { status: "unknown", operatorCode: providerStatus || "UNKNOWN" };
+    } catch (err: any) {
+      const operatorCode = err.response?.status
+        ? `HTTP_${err.response.status}`
+        : "NETWORK_ERROR";
+      return { status: "unknown", operatorCode };
     }
   }
 }

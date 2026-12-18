@@ -34,6 +34,31 @@ export async function getEventSyncCursor(
   return row ? row.cursor : null;
 }
 
+/**
+ * Moves cursor and last_ledger forward together. A replay or out-of-order scan
+ * from an older ledger leaves the stored checkpoint untouched.
+ */
+export async function advanceEventSyncCheckpoint(
+  streamKey: string,
+  cursor: string,
+  lastLedger: number,
+  db: Pick<typeof pool, "query"> = pool,
+): Promise<void> {
+  await db.query(
+    `
+      INSERT INTO event_sync_state (stream_key, cursor, last_ledger, updated_at)
+      VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+      ON CONFLICT (stream_key)
+      DO UPDATE SET
+        cursor = EXCLUDED.cursor,
+        last_ledger = EXCLUDED.last_ledger,
+        updated_at = CURRENT_TIMESTAMP
+      WHERE event_sync_state.last_ledger <= EXCLUDED.last_ledger;
+    `,
+    [streamKey, cursor, lastLedger],
+  );
+}
+
 /** Upserts the cursor for a stream, bumping updated_at. */
 export async function setEventSyncCursor(
   streamKey: string,
