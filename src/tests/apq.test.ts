@@ -9,10 +9,23 @@
  *  - Payload size reduction verified (hash vs full query string)
  *  - TTL is applied on set
  *  - Key prefix isolation (apq: namespace)
+ *  - In-memory fallback capped at 1,000 entries with LRU eviction (#2669)
+ *  - Explicit 24 h TTL on every persisted entry (#2669)
+ *  - Apollo APQ hit / PersistedQueryNotFound / depth-limit rejection (#2669)
  */
 
-import { RedisAPQCache } from "../graphql/apqCache";
+import { createHash } from "crypto";
 import { EventEmitter } from "events";
+import { ApolloServer } from "apollo-server-express";
+import { makeExecutableSchema } from "@graphql-tools/schema";
+import {
+  APQ_DEFAULT_MEMORY_MAX_ENTRIES,
+  APQ_DEFAULT_TTL_SECONDS,
+  InMemoryLRUAPQCache,
+  RedisAPQCache,
+} from "../graphql/apqCache";
+import { createGraphqlValidationRules } from "../graphql/validationRules";
+import { register } from "../monitoring/metrics";
 
 // ---------------------------------------------------------------------------
 // Mock ioredis client
@@ -256,5 +269,244 @@ describe("RedisAPQCache", () => {
         `[APQ] Payload reduction: ${fullQueryPayloadSize}B → ${hashPayloadSize}B (${reduction}% smaller)`,
       );
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #2669 — bounded cache, explicit TTL, limits enforced for APQ documents
+// ---------------------------------------------------------------------------
+
+async function evictionCount(): Promise<number> {
+  const metric = await register
+    .getSingleMetric("graphql_apq_cache_evictions_total")
+    ?.get();
+  return metric?.values[0]?.value ?? 0;
+}
+
+describe("InMemoryLRUAPQCache", () => {
+  it("caps the fallback cache at 1,000 entries by default", async () => {
+    expect(APQ_DEFAULT_MEMORY_MAX_ENTRIES).toBe(1000);
+    const cache = new InMemoryLRUAPQCache();
+    const before = await evictionCount();
+
+    for (let i = 0; i < 1500; i++) await cache.set(`hash-${i}`, `q${i}`);
+
+    expect(cache.size).toBe(1000);
+    expect(await cache.get("hash-0")).toBeUndefined();
+    expect(await cache.get("hash-499")).toBeUndefined();
+    expect(await cache.get("hash-500")).toBe("q500");
+    expect(await cache.get("hash-1499")).toBe("q1499");
+    expect(await evictionCount()).toBe(before + 500);
+  });
+
+  it("evicts the least recently used entry, not the oldest inserted", async () => {
+    const cache = new InMemoryLRUAPQCache(3, 60);
+    await cache.set("a", "A");
+    await cache.set("b", "B");
+    await cache.set("c", "C");
+    await cache.get("a"); // a is now most recently used
+    await cache.set("d", "D");
+
+    expect(await cache.get("b")).toBeUndefined();
+    expect(await cache.get("a")).toBe("A");
+    expect(await cache.get("c")).toBe("C");
+    expect(await cache.get("d")).toBe("D");
+  });
+
+  it("expires entries after their TTL", async () => {
+    let now = 1_000_000;
+    const cache = new InMemoryLRUAPQCache(10, 60, () => now);
+    await cache.set("k", "v");
+    now += 59_000;
+    expect(await cache.get("k")).toBe("v");
+    now += 2_000;
+    expect(await cache.get("k")).toBeUndefined();
+    expect(cache.size).toBe(0);
+  });
+});
+
+describe("RedisAPQCache — TTL and bounded fallback", () => {
+  it("defaults to an explicit 24 hour TTL", async () => {
+    expect(APQ_DEFAULT_TTL_SECONDS).toBe(86400);
+    const redis = makeMockRedis();
+    const cache = new RedisAPQCache(redis as any);
+    await cache.set(SAMPLE_HASH, SAMPLE_QUERY);
+    expect(redis.set).toHaveBeenCalledWith(
+      `apq:${SAMPLE_HASH}`,
+      SAMPLE_QUERY,
+      "EX",
+      86400,
+    );
+  });
+
+  it.each([0, -5, undefined])(
+    "never writes an entry without a TTL (ttl option %p)",
+    async (ttl) => {
+      const redis = makeMockRedis();
+      const cache = new RedisAPQCache(redis as any, 86400);
+      await cache.set(SAMPLE_HASH, SAMPLE_QUERY, { ttl });
+      expect(redis.set).toHaveBeenCalledWith(
+        `apq:${SAMPLE_HASH}`,
+        SAMPLE_QUERY,
+        "EX",
+        86400,
+      );
+    },
+  );
+
+  it("serves from the size-capped memory fallback while Redis is down", async () => {
+    const redis = makeMockRedis();
+    const fallback = new InMemoryLRUAPQCache(2, 60);
+    const cache = new RedisAPQCache(redis as any, 86400, fallback);
+    redis.emit("error", new Error("ECONNREFUSED"));
+
+    await cache.set("h1", "q1");
+    await cache.set("h2", "q2");
+    await cache.set("h3", "q3");
+
+    expect(redis.set).not.toHaveBeenCalled();
+    expect(fallback.size).toBe(2);
+    expect(await cache.get("h1")).toBeUndefined();
+    expect(await cache.get("h3")).toBe("q3");
+  });
+
+  it("falls back to memory when a Redis write fails", async () => {
+    const redis = makeMockRedis({
+      set: jest.fn().mockRejectedValue(new Error("READONLY")),
+      get: jest.fn().mockRejectedValue(new Error("READONLY")),
+    });
+    const cache = new RedisAPQCache(redis as any, 86400);
+    const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+    await cache.set(SAMPLE_HASH, SAMPLE_QUERY);
+    expect(await cache.get(SAMPLE_HASH)).toBe(SAMPLE_QUERY);
+    warn.mockRestore();
+  });
+});
+
+describe("Apollo APQ request flow with depth/complexity limits", () => {
+  const typeDefs = `
+    type Node { id: ID!  child: Node }
+    type Query { node: Node }
+  `;
+  const resolvers = {
+    Query: { node: () => ({ id: "1" }) },
+    Node: { child: (parent: { id: string }) => ({ id: `${parent.id}.1` }) },
+  };
+
+  const sha256 = (query: string) =>
+    createHash("sha256").update(query).digest("hex");
+  const apq = (hash: string) => ({
+    persistedQuery: { version: 1, sha256Hash: hash },
+  });
+
+  const SHALLOW = "query Shallow { node { id child { id } } }";
+  // 6 levels of selection — exceeds the default depth limit of 5.
+  const DEEP =
+    "query Deep { node { child { child { child { child { child { id } } } } } } }";
+
+  let server: ApolloServer;
+  let redis: ReturnType<typeof makeMockRedis>;
+  // Apollo namespaces APQ keys with "apq:" before they reach the adapter,
+  // which adds its own "apq:" prefix.
+  const redisKey = (hash: string) => `apq:apq:${hash}`;
+
+  beforeEach(async () => {
+    redis = makeMockRedis();
+    server = new ApolloServer({
+      schema: makeExecutableSchema({ typeDefs, resolvers }),
+      persistedQueries: {
+        cache: new RedisAPQCache(redis as any, 86400),
+        ttl: 86400,
+      },
+      validationRules: createGraphqlValidationRules(),
+    });
+    await server.start();
+  });
+
+  afterEach(async () => {
+    await server.stop();
+  });
+
+  it("APQ miss: hash-only request for an unknown hash returns PersistedQueryNotFound", async () => {
+    const res = await server.executeOperation({
+      extensions: apq(sha256(SHALLOW)),
+    } as any);
+
+    expect(res.data).toBeUndefined();
+    expect(res.errors?.[0]?.extensions?.code).toBe("PERSISTED_QUERY_NOT_FOUND");
+    expect(res.errors?.[0]?.message).toBe("PersistedQueryNotFound");
+  });
+
+  it("APQ hit: registers on query + hash, then serves hash-only requests from the cache", async () => {
+    const hash = sha256(SHALLOW);
+    const register = await server.executeOperation({
+      query: SHALLOW,
+      extensions: apq(hash),
+    } as any);
+    expect(register.errors).toBeUndefined();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(redis._store.get(redisKey(hash))).toEqual({
+      value: SHALLOW,
+      ttl: 86400,
+    });
+
+    const hit = await server.executeOperation({
+      extensions: apq(hash),
+    } as any);
+    expect(hit.errors).toBeUndefined();
+    expect(hit.data).toEqual({ node: { id: "1", child: { id: "1.1" } } });
+  });
+
+  it("rejects an over-deep query on registration and does not persist it", async () => {
+    const hash = sha256(DEEP);
+    const res = await server.executeOperation({
+      query: DEEP,
+      extensions: apq(hash),
+    } as any);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(res.data).toBeUndefined();
+    expect(res.errors?.[0]?.extensions?.code).toBe("GRAPHQL_VALIDATION_FAILED");
+    expect(res.errors?.[0]?.message).toMatch(/exceeds maximum operation depth/);
+    expect(redis._store.has(redisKey(hash))).toBe(false);
+  });
+
+  it("rejects an over-deep query fetched via APQ hash (pre-seeded cache entry)", async () => {
+    // e.g. persisted by an instance running with looser limits
+    const hash = sha256(DEEP);
+    redis._store.set(redisKey(hash), { value: DEEP, ttl: 86400 });
+
+    const res = await server.executeOperation({
+      extensions: apq(hash),
+    } as any);
+
+    expect(res.data).toBeUndefined();
+    expect(res.errors?.[0]?.extensions?.code).toBe("GRAPHQL_VALIDATION_FAILED");
+    expect(res.errors?.[0]?.message).toMatch(/exceeds maximum operation depth/);
+  });
+
+  it("rejects an APQ-fetched query that exceeds the complexity limit", async () => {
+    await server.stop();
+    process.env.GRAPHQL_MAX_COMPLEXITY = "2";
+    try {
+      server = new ApolloServer({
+        schema: makeExecutableSchema({ typeDefs, resolvers }),
+        persistedQueries: { cache: new RedisAPQCache(redis as any, 86400) },
+        validationRules: createGraphqlValidationRules(),
+      });
+      await server.start();
+    } finally {
+      delete process.env.GRAPHQL_MAX_COMPLEXITY;
+    }
+    const hash = sha256(SHALLOW);
+    redis._store.set(redisKey(hash), { value: SHALLOW, ttl: 86400 });
+
+    const res = await server.executeOperation({
+      extensions: apq(hash),
+    } as any);
+
+    expect(res.data).toBeUndefined();
+    expect(res.errors?.[0]?.message).toMatch(/complexity/i);
   });
 });

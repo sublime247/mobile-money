@@ -10,6 +10,13 @@
  * was away longer than the buffer window), the stream emits a `stream-gap`
  * control event describing what was lost before replaying what remains, so the
  * client knows its view is incomplete instead of silently missing events.
+ *
+ * Optionally (#2671) every event is also appended to a Redis Stream (see
+ * `RedisStreamEventStore`). On reconnect, when the requested id predates the
+ * in-process ring buffer (for example after a restart or deploy), the missed
+ * events are read back from the stream before the client switches to the live
+ * feed. Live events that arrive during that read are held and flushed after
+ * the replay, so ordering is preserved and nothing is delivered twice.
  */
 import { EventEmitter } from "events";
 import type { Request, Response } from "express";
@@ -59,6 +66,112 @@ export interface TransactionStreamStats {
   nextEventId: number;
 }
 
+/**
+ * Durable replay log. Implementations must keep events in id order and may
+ * trim old entries; `readAfter` reports the oldest id still retained so the
+ * stream can tell the client about anything that was trimmed.
+ */
+export interface TransactionEventStore {
+  append(event: BufferedTransactionEvent): Promise<void>;
+  readAfter(lastEventId: number): Promise<{
+    events: BufferedTransactionEvent[];
+    oldestRetainedId: number | null;
+  }>;
+  /** Most recent events, oldest first, used to warm the in-process buffer. */
+  readLatest(count: number): Promise<BufferedTransactionEvent[]>;
+}
+
+/** Subset of the node-redis v4 client used by `RedisStreamEventStore`. */
+export interface RedisStreamClient {
+  xAdd(
+    key: string,
+    id: string,
+    message: Record<string, string>,
+    options?: unknown,
+  ): Promise<unknown>;
+  xRange(
+    key: string,
+    start: string,
+    end: string,
+    options?: { COUNT?: number },
+  ): Promise<Array<{ id: string; message: Record<string, string> }>>;
+  xRevRange(
+    key: string,
+    start: string,
+    end: string,
+    options?: { COUNT?: number },
+  ): Promise<Array<{ id: string; message: Record<string, string> }>>;
+}
+
+const DEFAULT_STREAM_KEY = "sse:transaction-events";
+const DEFAULT_STREAM_MAXLEN = 1000;
+
+/**
+ * Redis Streams replay log. Entries use auto-generated stream ids and carry
+ * the SSE event id in the payload; the stream is capped (approximately) at
+ * `maxLen` entries, which defines the retention window.
+ */
+export class RedisStreamEventStore implements TransactionEventStore {
+  constructor(
+    private readonly client: RedisStreamClient,
+    private readonly key = process.env.SSE_REPLAY_STREAM_KEY ||
+      DEFAULT_STREAM_KEY,
+    private readonly maxLen = envInt(
+      "SSE_REPLAY_STREAM_MAXLEN",
+      DEFAULT_STREAM_MAXLEN,
+    ),
+  ) {}
+
+  async append(event: BufferedTransactionEvent): Promise<void> {
+    await this.client.xAdd(
+      this.key,
+      "*",
+      { eventId: String(event.id), payload: JSON.stringify(event) },
+      {
+        TRIM: {
+          strategy: "MAXLEN",
+          strategyModifier: "~",
+          threshold: this.maxLen,
+        },
+      },
+    );
+  }
+
+  async readAfter(lastEventId: number) {
+    const entries = await this.client.xRange(this.key, "-", "+", {
+      COUNT: this.maxLen * 2,
+    });
+    const events = entries
+      .map((entry) => decodeStreamEntry(entry.message))
+      .filter((e): e is BufferedTransactionEvent => e !== null);
+    return {
+      events: events.filter((e) => e.id > lastEventId),
+      oldestRetainedId: events.length > 0 ? events[0].id : null,
+    };
+  }
+
+  async readLatest(count: number): Promise<BufferedTransactionEvent[]> {
+    const entries = await this.client.xRevRange(this.key, "+", "-", {
+      COUNT: count,
+    });
+    return entries
+      .map((entry) => decodeStreamEntry(entry.message))
+      .filter((e): e is BufferedTransactionEvent => e !== null)
+      .reverse();
+  }
+}
+
+function decodeStreamEntry(
+  message: Record<string, string>,
+): BufferedTransactionEvent | null {
+  try {
+    const event = JSON.parse(message.payload) as BufferedTransactionEvent;
+    return Number.isSafeInteger(event?.id) ? event : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface TransactionStreamClient {
   userId: string;
   transactionId?: string;
@@ -73,10 +186,31 @@ let buffer: BufferedTransactionEvent[] = [];
 let nextEventId = 1;
 const activeConnections = new Set<symbol>();
 const heartbeatTimers = new Set<NodeJS.Timeout>();
+let eventStore: TransactionEventStore | null = null;
 
 function envInt(name: string, fallback: number, min = 1): number {
   const raw = Number(process.env[name]);
   return Number.isFinite(raw) && raw >= min ? Math.floor(raw) : fallback;
+}
+
+/**
+ * Installs (or, with `null`, removes) the durable replay log and warms the
+ * in-process buffer from it so ids keep increasing across restarts.
+ */
+export async function configureTransactionEventStore(
+  store: TransactionEventStore | null,
+): Promise<void> {
+  eventStore = store;
+  if (!store) return;
+  try {
+    const latest = await store.readLatest(replayBufferSize());
+    if (latest.length === 0) return;
+    const newestId = latest[latest.length - 1].id;
+    if (newestId >= nextEventId) nextEventId = newestId + 1;
+    if (buffer.length === 0) buffer = latest;
+  } catch (err) {
+    console.warn("[SSE] Failed to warm replay buffer from event store", err);
+  }
 }
 
 /** Capacity of the replay ring buffer — overridable for tests/deployments. */
@@ -105,6 +239,9 @@ export function publishTransactionEvent(
   }
 
   emitter.emit(TRANSACTION_EVENT, buffered);
+  eventStore?.append(buffered).catch((err) => {
+    console.warn("[SSE] Failed to append event to replay stream", err);
+  });
   return buffered;
 }
 
@@ -169,6 +306,7 @@ export function resetTransactionEventStream(): void {
   emitter.removeAllListeners();
   buffer = [];
   nextEventId = 1;
+  eventStore = null;
 }
 
 function isEventVisible(
@@ -190,6 +328,18 @@ function encodeEventFrame(event: BufferedTransactionEvent): string {
 
 function encodeControlFrame(name: string, data: unknown): string {
   return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/** Same rule as `getReplayEvents`: a gap exists when ids between the
+ *  requested position and the oldest retained event are gone. */
+function detectGap(
+  lastEventId: number,
+  oldestRetainedId: number | null,
+): ReplayResult["gap"] {
+  if (oldestRetainedId === null || lastEventId >= oldestRetainedId - 1) {
+    return null;
+  }
+  return { requestedId: lastEventId, oldestRetainedId };
 }
 
 /**
@@ -215,8 +365,20 @@ export function attachTransactionStream(
     }
   };
 
+  // While a replay from the durable store is in flight, live events are
+  // held here and flushed afterwards; `lastSentId` drops duplicates.
+  let pendingLive: BufferedTransactionEvent[] | null = null;
+  let lastSentId = 0;
+
+  const send = (event: BufferedTransactionEvent): void => {
+    if (event.id <= lastSentId || !isEventVisible(event, client)) return;
+    lastSentId = event.id;
+    write(encodeEventFrame(event));
+  };
+
   const onEvent = (event: BufferedTransactionEvent): void => {
-    if (isEventVisible(event, client)) write(encodeEventFrame(event));
+    if (pendingLive) pendingLive.push(event);
+    else send(event);
   };
 
   res.status(200);
@@ -239,10 +401,44 @@ export function attachTransactionStream(
     );
   } else if (lastEventId.kind === "valid") {
     const { events, gap } = getReplayEvents(lastEventId.value);
-    if (gap) write(encodeControlFrame("stream-gap", gap));
-    for (const event of events) {
-      if (isEventVisible(event, client)) write(encodeEventFrame(event));
+    const store = eventStore;
+    if (gap && store) {
+      // The in-process buffer no longer covers the requested id: catch up
+      // from the Redis Stream before switching to the live feed.
+      pendingLive = [];
+      void replayFromStore(store, lastEventId.value, events, gap);
+    } else {
+      if (gap) write(encodeControlFrame("stream-gap", gap));
+      for (const event of events) send(event);
     }
+  }
+
+  async function replayFromStore(
+    store: TransactionEventStore,
+    lastId: number,
+    localEvents: BufferedTransactionEvent[],
+    localGap: NonNullable<ReplayResult["gap"]>,
+  ): Promise<void> {
+    let replay = localEvents;
+    let gap: ReplayResult["gap"] = localGap;
+    try {
+      const stored = await store.readAfter(lastId);
+      const byId = new Map<number, BufferedTransactionEvent>();
+      for (const e of stored.events) byId.set(e.id, e);
+      for (const e of localEvents) byId.set(e.id, e);
+      replay = [...byId.values()].sort((a, b) => a.id - b.id);
+      gap = detectGap(
+        lastId,
+        stored.oldestRetainedId ?? localGap.oldestRetainedId,
+      );
+    } catch (err) {
+      console.warn("[SSE] Replay stream read failed; using local buffer", err);
+    }
+    if (gap) write(encodeControlFrame("stream-gap", gap));
+    for (const event of replay) send(event);
+    const held = pendingLive ?? [];
+    pendingLive = null;
+    for (const event of held) send(event);
   }
 
   const heartbeat = setInterval(

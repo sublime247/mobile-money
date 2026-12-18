@@ -710,6 +710,14 @@ async function initializeRuntime(): Promise<void> {
     await layeredCache.init();
     console.log("Layered cache (L1/L2) initialized");
 
+    // SSE Last-Event-ID catch-up replay backed by Redis Streams (#2671)
+    const { configureTransactionEventStore, RedisStreamEventStore } =
+      await import("./services/transactionEventStream.js");
+    await configureTransactionEventStore(
+      new RedisStreamEventStore(redisClient as never),
+    );
+    console.log("SSE replay stream initialized");
+
     const { providerSettingsService } =
       await import("./services/providerSettingsService.js");
     await providerSettingsService.getAllSettings();

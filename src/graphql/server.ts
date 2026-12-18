@@ -12,13 +12,8 @@ import { typeDefs } from "./schema";
 import { resolvers, subscriptionResolvers } from "./resolvers";
 import { buildGraphqlContext } from "./context";
 import { Server } from "http";
-import depthLimit from "graphql-depth-limit";
-import {
-  createComplexityRule,
-  simpleEstimator,
-  fieldExtensionsEstimator,
-} from "graphql-query-complexity";
-import { createAPQCache } from "./apqCache";
+import { createGraphqlValidationRules } from "./validationRules";
+import { apqTtlSeconds, createAPQCache } from "./apqCache";
 import { verifyToken } from "../auth/jwt";
 
 // Merge resolvers with subscription resolvers
@@ -109,20 +104,12 @@ export async function startApolloServer(
     // ---------------------------------------------------------------------------
     persistedQueries: {
       cache: apqCache,
-      // ttl is managed by the cache adapter itself (APQ_TTL_SECONDS env var)
+      // Explicit 24 h TTL (APQ_TTL_SECONDS) on every persisted query entry.
+      ttl: apqTtlSeconds(),
     },
 
-    validationRules: [
-      depthLimit(5),
-      // Enforce strict query complexity limit of 500 points per request
-      createComplexityRule({
-        maximumComplexity: 500,
-        estimators: [
-          fieldExtensionsEstimator(),
-          simpleEstimator({ defaultComplexity: 1 }),
-        ],
-      }),
-    ],
+    // Depth/complexity limits, applied to APQ-resolved documents too.
+    validationRules: createGraphqlValidationRules(),
     plugins: [
       process.env.NODE_ENV === "production"
         ? ApolloServerPluginLandingPageProductionDefault({ footer: false })

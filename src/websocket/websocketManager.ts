@@ -18,6 +18,27 @@ import {
   buildTransactionTopic,
   scheduleTokenExpiry,
 } from "./topicAuthorizer";
+import {
+  websocketActiveConnections,
+  websocketConnectionEventsTotal,
+} from "../monitoring/metrics";
+
+/** Close code sent when a user already holds the maximum number of sockets. */
+export const WS_CLOSE_CONNECTION_LIMIT = 4429;
+
+export interface WebSocketManagerOptions {
+  /** Max concurrent sockets per authenticated user (env WS_MAX_CONNECTIONS_PER_USER, default 5). */
+  maxConnectionsPerUser?: number;
+  /** Interval between ping frames (env WS_HEARTBEAT_INTERVAL_MS, default 30s). */
+  heartbeatIntervalMs?: number;
+  /** Time a socket has to answer a ping with a pong (env WS_PONG_TIMEOUT_MS, default 10s). */
+  pongTimeoutMs?: number;
+}
+
+function positiveIntFromEnv(name: string, fallback: number): number {
+  const parsed = Number.parseInt(process.env[name] ?? "", 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
 
 // ---------------------------------------------------------------------------
 // Types
@@ -46,7 +67,7 @@ interface AuthenticatedWebSocket extends WebSocket {
   isAlive: boolean;
   userId?: string;
   subscriptions: Set<string>;
-  missedPings: number; // tracks consecutive missed pongs
+  pongTimer?: ReturnType<typeof setTimeout> | null; // pending pong deadline
   expiryTimer?: ReturnType<typeof setTimeout> | null; // closes the socket at JWT exp
 }
 
@@ -79,10 +100,19 @@ export class WebSocketManager {
   public redisReady: Promise<void>;
 
   private readonly REDIS_CHANNEL = "transaction.updates";
-  private readonly HEARTBEAT_INTERVAL_MS = 10_000; // faster heartbeat for quicker stale detection
-  private readonly MAX_MISSED_PINGS = 2; // number of missed pings before termination
+  private readonly maxConnectionsPerUser: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly pongTimeoutMs: number;
 
-  constructor(httpServer: Server) {
+  constructor(httpServer: Server, options: WebSocketManagerOptions = {}) {
+    this.maxConnectionsPerUser =
+      options.maxConnectionsPerUser ??
+      positiveIntFromEnv("WS_MAX_CONNECTIONS_PER_USER", 5);
+    this.heartbeatIntervalMs =
+      options.heartbeatIntervalMs ??
+      positiveIntFromEnv("WS_HEARTBEAT_INTERVAL_MS", 30_000);
+    this.pongTimeoutMs =
+      options.pongTimeoutMs ?? positiveIntFromEnv("WS_PONG_TIMEOUT_MS", 10_000);
     this.wss = new WebSocketServer({ server: httpServer });
     WebSocketManager.activeInstance = this;
     this.init();
@@ -101,7 +131,7 @@ export class WebSocketManager {
       const client = ws as AuthenticatedWebSocket;
       client.isAlive = true;
       client.subscriptions = new Set();
-      client.missedPings = 0; // initialize missed ping counter
+      client.pongTimer = null;
 
       // Authenticate the client
       const token = this.extractToken(req);
@@ -138,6 +168,18 @@ export class WebSocketManager {
           return;
         }
 
+        // Per-user connection cap: reject before registering the socket.
+        const openForUser = this.userRooms.get(candidateUserId)?.size ?? 0;
+        if (openForUser >= this.maxConnectionsPerUser) {
+          websocketConnectionEventsTotal.inc({ event: "rejected_user_cap" });
+          logger.warn(
+            { userId: candidateUserId, limit: this.maxConnectionsPerUser },
+            "WebSocket connection rejected: per-user connection limit reached",
+          );
+          client.close(WS_CLOSE_CONNECTION_LIMIT, "Too many connections");
+          return;
+        }
+
         client.userId = candidateUserId;
 
         // Disconnect when the token expires so a stale session cannot keep streaming.
@@ -153,12 +195,16 @@ export class WebSocketManager {
       const clientId = `${client.userId}::${randomUUID()}`;
       this.clients.set(clientId, client);
       this.joinUserRoom(client.userId, clientId);
+      websocketActiveConnections.inc();
+      websocketConnectionEventsTotal.inc({ event: "connected" });
 
       console.log(`WebSocket client connected: ${clientId}`);
 
       // Handle pong responses to the heartbeat
       client.on("pong", () => {
         client.isAlive = true;
+        if (client.pongTimer) clearTimeout(client.pongTimer);
+        client.pongTimer = null;
       });
 
       // Handle incoming messages from client
@@ -461,14 +507,20 @@ export class WebSocketManager {
     clientId: string,
     client: AuthenticatedWebSocket,
   ): void {
+    // close and terminate can both lead here; only count the first one.
+    if (this.clients.get(clientId) !== client) return;
     // Remove client from all subscription maps
     for (const transactionId of client.subscriptions) {
       this.subscriptions.get(transactionId)?.delete(clientId);
     }
     if (client.expiryTimer) clearTimeout(client.expiryTimer);
     client.expiryTimer = null;
+    if (client.pongTimer) clearTimeout(client.pongTimer);
+    client.pongTimer = null;
     this.leaveUserRoom(client.userId, clientId);
     this.clients.delete(clientId);
+    websocketActiveConnections.dec();
+    websocketConnectionEventsTotal.inc({ event: "disconnected" });
     console.log(`WebSocket client disconnected: ${clientId}`);
   }
 
@@ -477,25 +529,38 @@ export class WebSocketManager {
   // -------------------------------------------------------------------------
 
   private startHeartbeat(): void {
-    this.heartbeatInterval = setInterval(() => {
-      for (const [clientId, client] of this.clients) {
-        if (!client.isAlive) {
-          client.missedPings += 1;
-          if (client.missedPings >= this.MAX_MISSED_PINGS) {
-            console.log(
-              `Terminating stale WebSocket client after ${client.missedPings} missed pings: ${clientId}`,
-            );
-            client.terminate();
-            this.handleDisconnect(clientId, client);
-            continue;
-          }
-        } else {
-          client.missedPings = 0; // reset on successful pong
-        }
-        client.isAlive = false;
+    this.heartbeatInterval = setInterval(
+      () => this.runHeartbeat(),
+      this.heartbeatIntervalMs,
+    );
+    this.heartbeatInterval.unref?.();
+  }
+
+  /**
+   * Ping every open socket and terminate any that has not answered with a
+   * pong within `pongTimeoutMs`. Public so tests can drive a heartbeat tick.
+   */
+  runHeartbeat(): void {
+    for (const [clientId, client] of this.clients) {
+      if (client.pongTimer) continue; // previous ping still awaiting a pong
+      client.isAlive = false;
+      client.pongTimer = setTimeout(() => {
+        client.pongTimer = null;
+        if (client.isAlive) return;
+        console.log(
+          `Terminating unresponsive WebSocket client (no pong within ${this.pongTimeoutMs}ms): ${clientId}`,
+        );
+        websocketConnectionEventsTotal.inc({ event: "evicted_idle" });
+        client.terminate();
+        this.handleDisconnect(clientId, client);
+      }, this.pongTimeoutMs);
+      client.pongTimer.unref?.();
+      try {
         client.ping();
+      } catch (err) {
+        logger.warn({ err, clientId }, "WebSocket ping failed");
       }
-    }, this.HEARTBEAT_INTERVAL_MS);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -547,9 +612,17 @@ export class WebSocketManager {
     if (this.heartbeatInterval) {
       clearInterval(this.heartbeatInterval);
     }
-    await this.redisSub?.unsubscribe();
-    await this.redisSub?.disconnect();
-    await this.redisPub?.disconnect();
+    for (const client of this.clients.values()) {
+      if (client.pongTimer) clearTimeout(client.pongTimer);
+      client.pongTimer = null;
+    }
+    try {
+      await this.redisSub?.unsubscribe();
+      await this.redisSub?.disconnect();
+      await this.redisPub?.disconnect();
+    } catch (err) {
+      logger.warn({ err }, "WebSocket Redis pub/sub teardown failed");
+    }
     this.wss.close();
 
     if (WebSocketManager.activeInstance === this) {
@@ -560,6 +633,11 @@ export class WebSocketManager {
   /** Returns the number of currently connected clients. */
   get connectionCount(): number {
     return this.clients.size;
+  }
+
+  /** Returns the number of open sockets held by a user. */
+  connectionCountForUser(userId: string): number {
+    return this.userRooms.get(userId)?.size ?? 0;
   }
 
   static getInstance(): WebSocketManager | null {
