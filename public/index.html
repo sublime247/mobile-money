@@ -20,35 +20,54 @@
   </header>
 
   <main class="container">
-    <section class="card">
-      <h2>Exchange Rate Calculator</h2>
-      <div class="calculator-grid">
+    <section class="card" aria-labelledby="calc-heading">
+      <h2 id="calc-heading">Exchange Rate Calculator</h2>
+      <div class="calculator-grid" role="group" aria-labelledby="calc-heading">
         <div class="input-group">
-          <label for="calc-send-amount">You Send</label>
-          <input type="number" id="calc-send-amount" value="1000">
-          <select id="calc-send-currency">
-            <option value="XAF">XAF</option>
-            <option value="NGN">NGN</option>
-            <option value="KES">KES</option>
-            <option value="GHS">GHS</option>
-            <option value="TZS">TZS</option>
-            <option value="ZMW">ZMW</option>
-            <option value="RWF">RWF</option>
-          </select>
+          <label for="calc-send-amount" id="calc-send-label">You Send</label>
+          <div class="input-wrapper">
+            <input type="number" id="calc-send-amount" value="1000" min="0" step="any" inputmode="decimal" aria-describedby="calc-live-region">
+            <select id="calc-send-currency" aria-label="Send currency">
+              <option value="XAF">XAF</option>
+              <option value="NGN">NGN</option>
+              <option value="KES">KES</option>
+              <option value="GHS">GHS</option>
+              <option value="TZS">TZS</option>
+              <option value="ZMW">ZMW</option>
+              <option value="RWF">RWF</option>
+            </select>
+          </div>
+        </div>
+        <div class="calc-swap-row">
+          <button
+            type="button"
+            id="calc-swap-btn"
+            class="calc-swap-btn"
+            aria-label="Swap send and receive direction"
+            aria-pressed="false"
+            title="Swap currencies (Alt+S)"
+          >
+            <span aria-hidden="true">⇅</span> Swap
+          </button>
         </div>
         <div class="input-group">
-          <label for="calc-receive-amount">Recipient Gets</label>
-          <input type="text" id="calc-receive-amount" readonly>
-          <select id="calc-receive-asset">
-            <option value="USDC">USDC</option>
-            <option value="XLM">XLM</option>
-          </select>
+          <label for="calc-receive-amount" id="calc-receive-label">Recipient Gets</label>
+          <div class="input-wrapper">
+            <input type="text" id="calc-receive-amount" readonly aria-readonly="true" aria-live="polite">
+            <select id="calc-receive-asset" aria-label="Receive asset">
+              <option value="USDC">USDC</option>
+              <option value="XLM">XLM</option>
+            </select>
+          </div>
         </div>
       </div>
-      <div class="calc-details">
-        <p>Exchange Rate: <span id="rate-display">-</span></p>
-        <p>Operator Fee (1.5%): <span id="fee-display">-</span></p>
-        <p>Final Settlement: <strong id="final-display">-</strong></p>
+      <div id="calc-live-region" class="calc-details" aria-live="polite" aria-atomic="true">
+        <p class="detail-row">Exchange Rate: <span id="rate-display" class="calc-numeric">-</span></p>
+        <p class="detail-row">Operator Fee (1.5%): <span id="fee-display" class="calc-numeric">-</span></p>
+        <p class="detail-row total-row">Final Settlement: <strong id="final-display" class="calc-numeric">-</strong></p>
+        <div id="quote-countdown" class="quote-countdown" role="timer" aria-live="polite" aria-atomic="true">
+          <span id="quote-countdown-text" class="calc-numeric">Quote valid</span>
+        </div>
       </div>
     </section>
 

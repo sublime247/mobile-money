@@ -1,3 +1,13 @@
+.git
+.gitignore
+.env
+.env.*
 node_modules
 dist
+coverage
 Dockerfile
+*.md
+*.log
+**/*.test.ts
+**/*.spec.ts
+**/__tests__
