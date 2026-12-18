@@ -149,3 +149,45 @@ export const syntheticProbeSuccess = new Gauge({
   labelNames: ["probe"],
   registers: [register],
 });
+
+/** Real-time WebSocket connection metrics (#2670). */
+export const websocketActiveConnections = new Gauge({
+  name: "websocket_active_connections",
+  help: "Number of currently open, authenticated transaction WebSocket connections",
+  registers: [register],
+});
+
+export const websocketConnectionEventsTotal = new Counter({
+  name: "websocket_connection_events_total",
+  help: "WebSocket connection lifecycle events (connected, disconnected, rejected_user_cap, evicted_idle)",
+  labelNames: ["event"] as const,
+  registers: [register],
+});
+
+/** GraphQL Automatic Persisted Query cache metrics (#2669). */
+export const apqCacheEvictionsTotal = new Counter({
+  name: "graphql_apq_cache_evictions_total",
+  help: "Entries evicted from the in-memory APQ fallback cache (LRU)",
+  registers: [register],
+});
+
+export const apqCacheRequestsTotal = new Counter({
+  name: "graphql_apq_cache_requests_total",
+  help: "APQ cache lookups by backend and result",
+  labelNames: ["backend", "result"] as const,
+  registers: [register],
+});
+
+export const apqCacheSize = new Gauge({
+  name: "graphql_apq_memory_cache_entries",
+  help: "Current number of entries in the in-memory APQ fallback cache",
+  registers: [register],
+});
+
+/** API version deprecation metrics (#2672). */
+export const deprecatedRouteHitsTotal = new Counter({
+  name: "deprecated_route_hits_total",
+  help: "Requests served on deprecated API route prefixes",
+  labelNames: ["route", "client_id"] as const,
+  registers: [register],
+});

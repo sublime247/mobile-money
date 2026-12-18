@@ -33,10 +33,54 @@ import {
 import { transactionRoutes } from "../../src/routes/transactions";
 import { generateToken } from "../../src/auth/jwt";
 import {
+  configureTransactionEventStore,
   getTransactionStreamStats,
+  RedisStreamEventStore,
   resetTransactionEventStream,
+  type RedisStreamClient,
   type TransactionStreamStats,
 } from "../../src/services/transactionEventStream";
+
+/**
+ * In-memory stand-in for the node-redis Streams commands used by
+ * `RedisStreamEventStore` (XADD with MAXLEN trim, XRANGE, XREVRANGE).
+ */
+class FakeRedisStream implements RedisStreamClient {
+  entries: Array<{ id: string; message: Record<string, string> }> = [];
+  private seq = 0;
+  /** Optional hook run before XRANGE resolves, to interleave live events. */
+  beforeRange: (() => Promise<void>) | null = null;
+
+  async xAdd(
+    _key: string,
+    _id: string,
+    message: Record<string, string>,
+    options?: unknown,
+  ): Promise<string> {
+    const id = `${Date.now()}-${this.seq++}`;
+    this.entries.push({ id, message });
+    const threshold = (options as { TRIM?: { threshold?: number } })?.TRIM
+      ?.threshold;
+    if (threshold && this.entries.length > threshold) {
+      this.entries.splice(0, this.entries.length - threshold);
+    }
+    return id;
+  }
+
+  async xRange(_key: string, _start: string, _end: string) {
+    if (this.beforeRange) await this.beforeRange();
+    return [...this.entries];
+  }
+
+  async xRevRange(
+    _key: string,
+    _start: string,
+    _end: string,
+    options?: { COUNT?: number },
+  ) {
+    return [...this.entries].reverse().slice(0, options?.COUNT);
+  }
+}
 
 const OWNER_ID = "user-owner";
 const OTHER_USER_ID = "user-other";
@@ -645,5 +689,183 @@ describe("SSE transaction stream catch-up replay (integration)", () => {
     expect(reconnected.messages.some((m) => m.event === "stream-gap")).toBe(
       false,
     );
+  });
+
+  // -------------------------------------------------------------------------
+  // Redis Streams replay log (#2671)
+  // -------------------------------------------------------------------------
+
+  describe("with the Redis Streams replay log", () => {
+    let stream: FakeRedisStream;
+
+    async function useStream(maxLen: number): Promise<void> {
+      await configureTransactionEventStore(
+        new RedisStreamEventStore(stream, "sse:test", maxLen),
+      );
+    }
+
+    /** Lets fire-and-forget XADDs settle. */
+    const flush = () => new Promise((resolve) => setImmediate(resolve));
+
+    beforeEach(() => {
+      stream = new FakeRedisStream();
+    });
+
+    it("assigns monotonic ids to every frame and mirrors them to the stream", async () => {
+      await useStream(50);
+      const client = await openStream({ transactionId: OWNER_TX });
+      const ids = [
+        await transition(OWNER_TX, TransactionStatus.Processing),
+        await transition(OWNER_TX, TransactionStatus.Completed),
+        await transition(OWNER_TX, TransactionStatus.Reversed),
+      ];
+      await client.waitForMessages(3);
+      await flush();
+
+      expect(client.messages.map((m) => m.id)).toEqual(ids);
+      expect(ids).toEqual([ids[0], ids[0] + 1, ids[0] + 2]);
+      expect(stream.entries.map((e) => Number(e.message.eventId))).toEqual(ids);
+    });
+
+    it("catches up from the stream when the local ring buffer has evicted the ids", async () => {
+      process.env.SSE_REPLAY_BUFFER_SIZE = "2";
+      await useStream(50);
+
+      const client = await openStream({ transactionId: OWNER_TX });
+      const firstId = await transition(OWNER_TX, TransactionStatus.Processing);
+      await client.waitFor((m) => m.id === firstId);
+      client.close();
+      await waitForStats((stats) => stats.connections === 0);
+
+      const missed: number[] = [];
+      for (let i = 0; i < 6; i++) {
+        missed.push(await transition(OWNER_TX, TransactionStatus.Processing));
+      }
+      await flush();
+      expect(getTransactionStreamStats().bufferedEvents).toBe(2);
+
+      const reconnected = await openStream({
+        transactionId: OWNER_TX,
+        lastEventId: String(firstId),
+      });
+      const replayed = await reconnected.waitForMessages(6);
+      expect(replayed.map((m) => m.id)).toEqual(missed);
+      expect(reconnected.messages.some((m) => m.event === "stream-gap")).toBe(
+        false,
+      );
+
+      const afterId = await transition(OWNER_TX, TransactionStatus.Completed);
+      await reconnected.waitFor((m) => m.id === afterId);
+      expect(reconnected.messages.map((m) => m.id)).toEqual([
+        ...missed,
+        afterId,
+      ]);
+    });
+
+    it("replays across a process restart and keeps ids increasing", async () => {
+      await useStream(50);
+      const firstId = await transition(OWNER_TX, TransactionStatus.Processing);
+      const missed = [
+        await transition(OWNER_TX, TransactionStatus.Completed),
+        await transition(OWNER_TX, TransactionStatus.Reversed),
+      ];
+      await flush();
+
+      // Simulated restart: in-process state is gone, the stream survives.
+      resetTransactionEventStream();
+      await useStream(50);
+      expect(getTransactionStreamStats().nextEventId).toBe(missed[1] + 1);
+
+      const reconnected = await openStream({
+        transactionId: OWNER_TX,
+        lastEventId: String(firstId),
+      });
+      const replayed = await reconnected.waitForMessages(2);
+      expect(replayed.map((m) => m.id)).toEqual(missed);
+
+      const afterId = await transition(OWNER_TX, TransactionStatus.ClawedBack);
+      expect(afterId).toBe(missed[1] + 1);
+      await reconnected.waitFor((m) => m.id === afterId);
+    });
+
+    it("sends a replay-gap warning when the id predates the stream retention window", async () => {
+      process.env.SSE_REPLAY_BUFFER_SIZE = "2";
+      await useStream(4);
+
+      const firstId = await transition(OWNER_TX, TransactionStatus.Processing);
+      for (let i = 0; i < 8; i++) {
+        await transition(OWNER_TX, TransactionStatus.Processing);
+      }
+      await flush();
+      const retained = stream.entries.map((e) => Number(e.message.eventId));
+      expect(retained).toHaveLength(4);
+
+      const reconnected = await openStream({
+        transactionId: OWNER_TX,
+        lastEventId: String(firstId),
+      });
+      const messages = await reconnected.waitForMessages(5);
+      expect(messages[0].event).toBe("stream-gap");
+      expect(JSON.parse(messages[0].data)).toEqual({
+        requestedId: firstId,
+        oldestRetainedId: retained[0],
+      });
+      expect(messages.slice(1).map((m) => m.id)).toEqual(retained);
+    });
+
+    it("holds live events published during the stream read and delivers them after the replay", async () => {
+      process.env.SSE_REPLAY_BUFFER_SIZE = "1";
+      await useStream(50);
+
+      const firstId = await transition(OWNER_TX, TransactionStatus.Processing);
+      const missed = [
+        await transition(OWNER_TX, TransactionStatus.Processing),
+        await transition(OWNER_TX, TransactionStatus.Processing),
+      ];
+      await flush();
+
+      let liveId = 0;
+      stream.beforeRange = async () => {
+        stream.beforeRange = null;
+        liveId = await transition(OWNER_TX, TransactionStatus.Completed);
+      };
+
+      const reconnected = await openStream({
+        transactionId: OWNER_TX,
+        lastEventId: String(firstId),
+      });
+      await reconnected.waitForMessages(3);
+      expect(reconnected.messages.map((m) => m.id)).toEqual([
+        ...missed,
+        liveId,
+      ]);
+      expect(reconnected.messages.some((m) => m.event === "stream-gap")).toBe(
+        false,
+      );
+    });
+
+    it("falls back to the local buffer gap notice when the stream read fails", async () => {
+      process.env.SSE_REPLAY_BUFFER_SIZE = "2";
+      await useStream(50);
+      const firstId = await transition(OWNER_TX, TransactionStatus.Processing);
+      for (let i = 0; i < 4; i++) {
+        await transition(OWNER_TX, TransactionStatus.Processing);
+      }
+      await flush();
+      stream.xRange = jest.fn().mockRejectedValue(new Error("ECONNREFUSED"));
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      const reconnected = await openStream({
+        transactionId: OWNER_TX,
+        lastEventId: String(firstId),
+      });
+      const messages = await reconnected.waitForMessages(3);
+      expect(messages[0].event).toBe("stream-gap");
+      expect(messages.slice(1).map((m) => m.id)).toEqual([
+        firstId + 3,
+        firstId + 4,
+      ]);
+      warn.mockRestore();
+    });
   });
 });
