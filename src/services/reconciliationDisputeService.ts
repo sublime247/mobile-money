@@ -1,255 +1,381 @@
-import { pool } from "../config/database";
-import { emailService } from "./email";
-import logger from "../utils/logger";
-
 /**
- * Automated dispute tickets for provider/ledger balance drift.
+ * ReconciliationDisputeService
  *
- * Called by the float reconciliation job. When |provider balance - ledger
- * balance| exceeds the configured tolerance it opens a high-priority ticket in
- * `reconciliation_disputes`, attaches the IDs of the transactions executed in
- * the reconciliation window, and notifies compliance. While a ticket is still
- * open/investigating, re-detections update it rather than opening duplicates.
+ * Owns the strict state-machine transitions for the dispute SLA workflow and
+ * connects them to the double-entry ledger.
+ *
+ * Supported statuses (this service's scope):
+ *
+ *   OPEN → INVESTIGATING → ESCALATED → RESOLVED_REFUND
+ *                                    → RESOLVED_REJECTED
+ *
+ * Rules:
+ *   - Every forward transition is recorded in `dispute_timeline`.
+ *   - ESCALATED disputes send an operator alert via the notification router.
+ *   - RESOLVED_REFUND triggers an automated ledger refund journal entry
+ *     (debit Customer Balances liability, credit Mobile Money Float asset)
+ *     using the double-entry LedgerService. The reference number is stored
+ *     on the dispute as `resolution` for auditability.
  */
 
-export const DRIFT_SOURCE = "provider_float";
-/** Cap on attached IDs so a very busy window can't produce an unbounded row. */
-const MAX_ATTACHED_TRANSACTIONS = 5000;
-const DEFAULT_WINDOW_MS = 60 * 60 * 1000;
+import { pool, queryRead, queryWrite } from "../config/database";
+import { LedgerService } from "./ledgerService";
+import logger from "../utils/logger";
+import type { DisputePriority } from "../models/dispute";
 
-export interface DriftCheck {
-  providerBalance: number;
-  ledgerBalance: number;
-  tolerance: number;
-  currency: string;
-  providers: Array<{
-    provider: string;
-    availableBalance: number;
-    currency: string;
-  }>;
-  windowStart: Date;
-  windowEnd: Date;
+// ── Status types ──────────────────────────────────────────────────────────────
+
+export type WatchdogDisputeStatus =
+  | "open"
+  | "investigating"
+  | "escalated"
+  | "resolved_refund"
+  | "resolved_rejected";
+
+/** Full set of valid watchdog transitions (source of truth). */
+const VALID_TRANSITIONS: Record<WatchdogDisputeStatus, WatchdogDisputeStatus[]> = {
+  open: ["investigating", "escalated"],
+  investigating: ["escalated"],
+  escalated: ["resolved_refund", "resolved_rejected"],
+  resolved_refund: [],
+  resolved_rejected: [],
+};
+
+const TERMINAL_STATUSES: WatchdogDisputeStatus[] = ["resolved_refund", "resolved_rejected"];
+
+// ── Errors ────────────────────────────────────────────────────────────────────
+
+export class IllegalDisputeTransitionError extends Error {
+  constructor(
+    readonly disputeId: string,
+    readonly from: WatchdogDisputeStatus,
+    readonly to: WatchdogDisputeStatus,
+  ) {
+    const allowed = VALID_TRANSITIONS[from];
+    super(
+      `Illegal dispute transition for ${disputeId}: "${from}" → "${to}". ` +
+        (allowed.length
+          ? `Allowed: [${allowed.join(", ")}]`
+          : `"${from}" is a terminal state.`),
+    );
+    this.name = "IllegalDisputeTransitionError";
+  }
 }
 
-export interface DriftDisputeResult {
+export class DisputeNotFoundError extends Error {
+  constructor(readonly disputeId: string) {
+    super(`Dispute ${disputeId} not found`);
+    this.name = "DisputeNotFoundError";
+  }
+}
+
+export class RefundPostingError extends Error {
+  constructor(
+    readonly disputeId: string,
+    readonly cause: Error,
+  ) {
+    super(`Ledger refund posting failed for dispute ${disputeId}: ${cause.message}`);
+    this.name = "RefundPostingError";
+  }
+}
+
+// ── Row shapes ────────────────────────────────────────────────────────────────
+
+interface DisputeRow {
   id: string;
-  created: boolean;
-  balanceDelta: number;
-  transactionCount: number;
+  transaction_id: string;
+  status: string;
+  priority: string;
+  resolution: string | null;
+  assigned_to: string | null;
+  amount: string | null;
+  currency: string | null;
+  user_id: string | null;
 }
 
-/** Net balance delta between the provider-reported and ledger balances. */
-export function calculateBalanceDelta(
-  providerBalance: number,
-  ledgerBalance: number,
-): number {
-  return providerBalance - ledgerBalance;
-}
+// ─────────────────────────────────────────────────────────────────────────────
 
-export function exceedsTolerance(delta: number, tolerance: number): boolean {
-  return Math.abs(delta) > tolerance;
-}
+export class ReconciliationDisputeService {
+  private ledger: LedgerService;
 
-/**
- * Start of the reconciliation window = the previous check's timestamp. Must be
- * read before the current run's rows are written to provider_balance_ledger.
- */
-export async function resolveReconciliationWindowStart(
-  now: Date = new Date(),
-): Promise<Date> {
-  try {
-    const result = await pool.query<{ last_checked_at: Date | null }>(
-      "SELECT MAX(checked_at) AS last_checked_at FROM provider_balance_ledger",
-    );
-    const last = result?.rows?.[0]?.last_checked_at;
-    if (last) return new Date(last);
-  } catch (error) {
-    logger.warn(
-      { error },
-      "[reconciliation-dispute] Could not read previous check time; using default window",
-    );
+  constructor(ledgerService?: LedgerService) {
+    this.ledger = ledgerService ?? new LedgerService();
   }
-  return new Date(now.getTime() - DEFAULT_WINDOW_MS);
-}
 
-/** IDs of transactions executed (created or updated) inside the window. */
-export async function fetchWindowTransactionIds(
-  windowStart: Date,
-  windowEnd: Date,
-): Promise<string[]> {
-  const result = await pool.query<{ id: string }>(
-    `SELECT id
-       FROM transactions
-      WHERE (created_at > $1 AND created_at <= $2)
-         OR (updated_at > $1 AND updated_at <= $2)
-      ORDER BY created_at ASC
-      LIMIT $3`,
-    [windowStart, windowEnd, MAX_ATTACHED_TRANSACTIONS],
-  );
-  return (result?.rows ?? []).map((row) => row.id);
-}
+  // ── Transition enforcement ────────────────────────────────────────────────
 
-async function notifyCompliance(
-  disputeId: string,
-  check: DriftCheck,
-  delta: number,
-  transactionCount: number,
-): Promise<boolean> {
-  const summary = {
-    disputeId,
-    priority: "high",
-    providerBalance: check.providerBalance,
-    ledgerBalance: check.ledgerBalance,
-    balanceDelta: delta,
-    tolerance: check.tolerance,
-    currency: check.currency,
-    transactionCount,
-    windowStart: check.windowStart.toISOString(),
-    windowEnd: check.windowEnd.toISOString(),
-  };
-  const text = `🚨 Reconciliation drift: provider float differs from ledger by ${delta.toFixed(2)} (tolerance ${check.tolerance.toFixed(2)}). Dispute ${disputeId} opened with ${transactionCount} transaction(s) attached.`;
+  /**
+   * Move a dispute to `newStatus`, enforcing the strict transition graph.
+   * Writes a `dispute_timeline` entry for every successful move.
+   *
+   * @throws IllegalDisputeTransitionError for forbidden moves
+   * @throws DisputeNotFoundError when the dispute doesn't exist
+   */
+  async transition(
+    disputeId: string,
+    newStatus: WatchdogDisputeStatus,
+    actor: string,
+    resolution?: string,
+  ): Promise<void> {
+    const dispute = await this.fetchDispute(disputeId);
+    const currentStatus = dispute.status as WatchdogDisputeStatus;
 
-  let delivered = false;
+    this.assertValidTransition(disputeId, currentStatus, newStatus);
 
-  const webhookUrl = process.env.COMPLIANCE_WEBHOOK_URL;
-  if (webhookUrl) {
+    if (TERMINAL_STATUSES.includes(newStatus) && !resolution) {
+      throw new Error(
+        `A resolution text is required when transitioning to "${newStatus}"`,
+      );
+    }
+
+    const client = await pool.connect();
     try {
-      const response = await fetch(webhookUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        // `text` for Slack, `content` for Discord.
-        body: JSON.stringify({ text, content: text, summary }),
-      });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      delivered = true;
-    } catch (error) {
-      logger.error(
-        { error },
-        "[reconciliation-dispute] Compliance webhook delivery failed",
-      );
-    }
-  }
+      await client.query("BEGIN");
 
-  const email = process.env.COMPLIANCE_EMAIL;
-  const templateId = process.env.SENDGRID_RECONCILIATION_DISPUTE_TEMPLATE_ID;
-  if (email && templateId) {
-    await emailService.sendEmail({
-      to: email,
-      templateId,
-      dynamicTemplateData: summary,
+      // Update dispute row
+      await client.query(
+        `UPDATE disputes
+            SET status      = $1,
+                resolution  = COALESCE($2, resolution),
+                updated_at  = NOW()
+          WHERE id = $3`,
+        [newStatus, resolution ?? null, disputeId],
+      );
+
+      // Append timeline event
+      await client.query(
+        `INSERT INTO dispute_timeline
+           (dispute_id, event_type, old_status, new_status, actor, description)
+         VALUES ($1, 'status_change', $2, $3, $4, $5)`,
+        [
+          disputeId,
+          currentStatus,
+          newStatus,
+          actor,
+          resolution ?? `Transitioned by ${actor}`,
+        ],
+      );
+
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
+    }
+
+    logger.info("[ReconciliationDisputeService] Status transition", {
+      disputeId,
+      from: currentStatus,
+      to: newStatus,
+      actor,
     });
-    delivered = true;
-  }
 
-  if (!delivered) {
-    logger.warn(
-      "[reconciliation-dispute] No COMPLIANCE_WEBHOOK_URL or COMPLIANCE_EMAIL (+ SENDGRID_RECONCILIATION_DISPUTE_TEMPLATE_ID) configured; compliance not notified",
-    );
-  }
-  return delivered;
-}
-
-/**
- * Opens (or refreshes) the high-priority drift ticket. Returns null when the
- * drift is within tolerance.
- */
-export async function openDriftDispute(
-  check: DriftCheck,
-): Promise<DriftDisputeResult | null> {
-  const delta = calculateBalanceDelta(
-    check.providerBalance,
-    check.ledgerBalance,
-  );
-  if (!exceedsTolerance(delta, check.tolerance)) return null;
-
-  const transactionIds = await fetchWindowTransactionIds(
-    check.windowStart,
-    check.windowEnd,
-  );
-
-  const reason = `Provider reported balance ${check.providerBalance.toFixed(2)} differs from ledger balance ${check.ledgerBalance.toFixed(2)} by ${delta.toFixed(2)}, exceeding tolerance ${check.tolerance.toFixed(2)}.`;
-
-  const result = await pool.query<{
-    id: string;
-    created: boolean;
-    transaction_ids: string[];
-  }>(
-    `INSERT INTO reconciliation_disputes
-       (source, priority, reason, currency, provider_balance, ledger_balance,
-        balance_delta, tolerance, window_start, window_end, transaction_ids, metadata)
-     VALUES ($1, 'high', $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-     ON CONFLICT (source) WHERE status IN ('open', 'investigating')
-     DO UPDATE SET
-       reason = EXCLUDED.reason,
-       currency = EXCLUDED.currency,
-       provider_balance = EXCLUDED.provider_balance,
-       ledger_balance = EXCLUDED.ledger_balance,
-       balance_delta = EXCLUDED.balance_delta,
-       tolerance = EXCLUDED.tolerance,
-       window_end = EXCLUDED.window_end,
-       transaction_ids = ARRAY(
-         SELECT DISTINCT t FROM unnest(
-           reconciliation_disputes.transaction_ids || EXCLUDED.transaction_ids
-         ) AS t
-       ),
-       metadata = EXCLUDED.metadata,
-       occurrence_count = reconciliation_disputes.occurrence_count + 1,
-       last_detected_at = now(),
-       updated_at = now()
-     RETURNING id, (xmax = 0) AS created, transaction_ids`,
-    [
-      DRIFT_SOURCE,
-      reason,
-      check.currency,
-      check.providerBalance,
-      check.ledgerBalance,
-      delta,
-      check.tolerance,
-      check.windowStart,
-      check.windowEnd,
-      transactionIds,
-      JSON.stringify({ providers: check.providers }),
-    ],
-  );
-
-  const row = result?.rows?.[0];
-  if (!row) return null;
-
-  const transactionCount = row.transaction_ids?.length ?? transactionIds.length;
-
-  logger.error(
-    {
-      disputeId: row.id,
-      created: row.created,
-      delta,
-      tolerance: check.tolerance,
-      transactionCount,
-    },
-    row.created
-      ? "[reconciliation-dispute] High-priority drift dispute opened"
-      : "[reconciliation-dispute] Drift persists; existing dispute updated",
-  );
-
-  // Only page compliance for a new ticket, not every hourly re-detection.
-  if (row.created) {
-    const notified = await notifyCompliance(
-      row.id,
-      check,
-      delta,
-      transactionCount,
-    );
-    if (notified) {
-      await pool.query(
-        "UPDATE reconciliation_disputes SET compliance_notified_at = now() WHERE id = $1",
-        [row.id],
+    // Post-transition side-effects (outside the DB transaction so they don't
+    // block the state change itself — failures are logged, not re-thrown)
+    if (newStatus === "escalated") {
+      this.notifyOperator(disputeId, dispute.priority as DisputePriority, currentStatus).catch(
+        (err) =>
+          logger.error("[ReconciliationDisputeService] Operator alert failed", {
+            disputeId,
+            err,
+          }),
       );
+    }
+
+    if (newStatus === "resolved_refund") {
+      await this.postRefundJournalEntry(dispute);
     }
   }
 
-  return {
-    id: row.id,
-    created: row.created,
-    balanceDelta: delta,
-    transactionCount,
-  };
+  /**
+   * Escalate an overdue dispute directly to "escalated" status.
+   * Called by the SLA watchdog job.
+   */
+  async escalateDispute(
+    disputeId: string,
+    priority: DisputePriority,
+    currentStatus: string,
+  ): Promise<void> {
+    // Re-read the dispute to ensure fresh status before transition
+    const dispute = await this.fetchDispute(disputeId);
+    const freshStatus = dispute.status as WatchdogDisputeStatus;
+
+    if (TERMINAL_STATUSES.includes(freshStatus)) {
+      logger.debug("[ReconciliationDisputeService] Skipping terminal dispute", {
+        disputeId,
+        status: freshStatus,
+      });
+      return;
+    }
+
+    if (freshStatus === "escalated") {
+      logger.debug("[ReconciliationDisputeService] Already escalated", { disputeId });
+      return;
+    }
+
+    await this.transition(
+      disputeId,
+      "escalated",
+      "system:sla-watchdog",
+      `Auto-escalated by SLA watchdog: 24h response SLA breached (priority: ${priority})`,
+    );
+  }
+
+  /**
+   * Resolve a dispute as a refund — posts the ledger entry and sets terminal status.
+   */
+  async resolveAsRefund(
+    disputeId: string,
+    resolution: string,
+    actor: string,
+  ): Promise<void> {
+    await this.transition(disputeId, "resolved_refund", actor, resolution);
+  }
+
+  /**
+   * Resolve a dispute as rejected — no ledger posting.
+   */
+  async resolveAsRejected(
+    disputeId: string,
+    resolution: string,
+    actor: string,
+  ): Promise<void> {
+    await this.transition(disputeId, "resolved_rejected", actor, resolution);
+  }
+
+  // ── Transition validation ─────────────────────────────────────────────────
+
+  assertValidTransition(
+    disputeId: string,
+    from: WatchdogDisputeStatus,
+    to: WatchdogDisputeStatus,
+  ): void {
+    const allowed = VALID_TRANSITIONS[from];
+    if (!allowed) {
+      throw new IllegalDisputeTransitionError(disputeId, from, to);
+    }
+    if (!allowed.includes(to)) {
+      throw new IllegalDisputeTransitionError(disputeId, from, to);
+    }
+  }
+
+  /**
+   * Check whether a status is terminal (no further transitions accepted).
+   */
+  isTerminal(status: WatchdogDisputeStatus): boolean {
+    return TERMINAL_STATUSES.includes(status);
+  }
+
+  // ── Ledger posting ────────────────────────────────────────────────────────
+
+  /**
+   * Post a double-entry refund journal entry when a dispute resolves as refund.
+   *
+   * Entries:
+   *   DR  Customer Balances (2000)   — restore the customer's liability balance
+   *   CR  Mobile Money Float (1100)  — reduce the float asset
+   *
+   * The reference number is stored on the dispute resolution field.
+   */
+  private async postRefundJournalEntry(dispute: DisputeRow): Promise<void> {
+    // Fetch transaction amount and currency
+    const txResult = await queryRead<{
+      amount: string;
+      currency: string;
+      user_id: string;
+      reference_number: string;
+    }>(
+      `SELECT amount::text, currency, user_id, reference_number
+         FROM transactions
+        WHERE id = $1`,
+      [dispute.transaction_id],
+    );
+
+    if (!txResult.rows[0]) {
+      logger.error("[ReconciliationDisputeService] Transaction not found for refund", {
+        disputeId: dispute.id,
+        transactionId: dispute.transaction_id,
+      });
+      return;
+    }
+
+    const tx = txResult.rows[0];
+    const amount = parseFloat(tx.amount);
+    const refundRef = `DISPUTE-REFUND-${dispute.id.slice(0, 8).toUpperCase()}`;
+
+    try {
+      await this.ledger.postWithdrawalRefund(
+        amount,
+        refundRef,
+        dispute.transaction_id,
+        tx.user_id,
+        `Dispute ${dispute.id} resolved as refund`,
+      );
+
+      // Store the refund reference on the dispute for auditability
+      await queryWrite(
+        `UPDATE disputes
+            SET resolution = CONCAT(resolution, E'\\nLedger ref: ', $1),
+                updated_at = NOW()
+          WHERE id = $2`,
+        [refundRef, dispute.id],
+      );
+
+      logger.info("[ReconciliationDisputeService] Refund journal entry posted", {
+        disputeId: dispute.id,
+        transactionId: dispute.transaction_id,
+        amount,
+        refundRef,
+      });
+    } catch (err) {
+      throw new RefundPostingError(dispute.id, err as Error);
+    }
+  }
+
+  // ── Operator alert ────────────────────────────────────────────────────────
+
+  private async notifyOperator(
+    disputeId: string,
+    priority: DisputePriority,
+    previousStatus: string,
+  ): Promise<void> {
+    // Dynamic import to avoid circular deps at module load time.
+    const { notificationRouter } = await import("./notificationRouter.js");
+    await notificationRouter.sendDisputeNotification({
+      disputeId,
+      transactionId: "", // resolved inside the router from disputeId
+      event: "dispute.escalated_to_senior_operator",
+      status: "escalated" as any,
+      message: `ESCALATION: Dispute ${disputeId} (priority: ${priority}) breached 24h SLA response window. Previous status: ${previousStatus}.`,
+      metadata: { priority, previousStatus },
+    });
+  }
+
+  // ── DB helpers ────────────────────────────────────────────────────────────
+
+  private async fetchDispute(disputeId: string): Promise<DisputeRow> {
+    const result = await queryRead<DisputeRow>(
+      `SELECT
+           d.id,
+           d.transaction_id,
+           d.status,
+           d.priority,
+           d.resolution,
+           d.assigned_to,
+           t.amount::text AS amount,
+           t.currency,
+           t.user_id
+         FROM disputes d
+         LEFT JOIN transactions t ON t.id = d.transaction_id
+        WHERE d.id = $1`,
+      [disputeId],
+    );
+
+    if (!result.rows[0]) {
+      throw new DisputeNotFoundError(disputeId);
+    }
+
+    return result.rows[0];
+  }
 }

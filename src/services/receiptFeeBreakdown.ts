@@ -2,6 +2,7 @@ import { Transaction } from "../models/transaction";
 import { currencyService, SupportedCurrency } from "./currency";
 import { getTaxConfig } from "./taxService";
 import { calculateFee } from "../utils/fees";
+import { feeService, type ItemizedFeeBreakdown } from "./feeService";
 import logger from "../utils/logger";
 
 /** A single fee line expressed in both the source fiat and the Stellar asset. */
@@ -29,6 +30,20 @@ export interface ReceiptFeeBreakdown {
   tax: TaxLine;
   total_fees: DualCurrencyAmount;
   total: DualCurrencyAmount;
+  /**
+   * Three-part itemized breakdown from the dynamic fee engine.
+   * Present when the transaction has a known source/destination corridor.
+   * Absent (undefined) for legacy transactions that pre-date the engine.
+   */
+  itemized?: {
+    platformFee: DualCurrencyAmount;
+    providerFee: DualCurrencyAmount;
+    networkFee: DualCurrencyAmount;
+    promoApplied: boolean;
+    promoName: string | null;
+    vipDiscountApplied: boolean;
+    vipDiscountPercent: number;
+  };
 }
 
 /** Optionally persisted per-transaction fees (fiat units) in `metadata.fee_breakdown`. */
@@ -99,6 +114,8 @@ export function assembleFeeBreakdown(input: {
   country: string | null;
   /** Asset units per 1 fiat unit; null when no rate is known. */
   assetPerFiat: number | null;
+  /** Pre-computed itemized breakdown from the dynamic fee engine (optional). */
+  itemized?: ItemizedFeeBreakdown;
 }): ReceiptFeeBreakdown {
   const { assetPerFiat } = input;
   const toAsset = (fiat: number): string | null =>
@@ -159,6 +176,18 @@ export function assembleFeeBreakdown(input: {
       fiat: fmt(round(amount + totalFees, FIAT_DP), FIAT_DP),
       asset: sumAssets([amountL.asset, totalFeesAsset]),
     },
+    // Attach the itemized dynamic breakdown when available.
+    itemized: input.itemized
+      ? {
+          platformFee: line(input.itemized.platformFeeMinorUnits / 100),
+          providerFee: line(input.itemized.providerFeeMinorUnits / 100),
+          networkFee: line(input.itemized.networkFeeMinorUnits / 100),
+          promoApplied: input.itemized.promoApplied,
+          promoName: input.itemized.promoName,
+          vipDiscountApplied: input.itemized.vipDiscountApplied,
+          vipDiscountPercent: input.itemized.vipDiscountPercent,
+        }
+      : undefined,
   };
 }
 
@@ -167,12 +196,15 @@ export function assembleFeeBreakdown(input: {
  * Fees persisted on the transaction (`metadata.fee_breakdown`) win; otherwise
  * the anchor fee is computed from the active fee configuration, the network
  * fee from the Stellar base fee, and VAT from the jurisdiction's tax settings.
+ *
+ * When the transaction carries `currency` and `metadata.destination_currency`
+ * the dynamic fee engine is also invoked to populate the `itemized` section
+ * (platformFee / providerFee / networkFee split).
  */
 export async function buildReceiptFeeBreakdown(
   tx: Transaction,
 ): Promise<ReceiptFeeBreakdown> {
   const fiatCurrency = (tx.currency || "XAF").toUpperCase();
-  // Receipts settle in a USD-pegged stablecoin unless the asset says otherwise.
   const assetCode = tx.assetCode || "USDC";
   const isNative = assetCode === "XLM";
   const amountFiat = Number(tx.originalAmount ?? tx.amount) || 0;
@@ -230,6 +262,29 @@ export async function buildReceiptFeeBreakdown(
     }
   }
 
+  // ── Dynamic itemized breakdown (platform / provider / network split) ──────
+  let itemized: ItemizedFeeBreakdown | undefined;
+  const destinationCurrency = (
+    (tx.metadata as Record<string, unknown> | null)?.destination_currency as string | undefined
+  )?.toUpperCase();
+
+  if (fiatCurrency && destinationCurrency && amountFiat > 0) {
+    try {
+      const amountMinorUnits = Math.round(amountFiat * 100);
+      const dynamicResult = await feeService.calculateDynamicFee({
+        amountMinorUnits,
+        sourceCurrency: fiatCurrency,
+        destinationCurrency,
+        userId: tx.userId || undefined,
+      });
+      itemized = dynamicResult.breakdown;
+    } catch (err) {
+      logger.warn("Receipt fee breakdown: dynamic fee engine unavailable", {
+        error: (err as Error).message,
+      });
+    }
+  }
+
   return assembleFeeBreakdown({
     fiatCurrency,
     assetCode,
@@ -240,5 +295,6 @@ export async function buildReceiptFeeBreakdown(
     vatRate,
     country,
     assetPerFiat,
+    itemized,
   });
 }
