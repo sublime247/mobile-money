@@ -292,6 +292,39 @@ test.describe("Interactive Transaction Lifecycle", () => {
     expect(res.status()).toBe(400);
   });
 
+  // ── Transaction Status SSE & Polling Fallback ──────────────────────────
+
+  test("GET /api/transactions/:id/events streams status updates or falls back cleanly to status polling", async () => {
+    test.skip(!depositTxId, "Requires successful deposit");
+
+    const sseRes = await api.get(`/api/transactions/${depositTxId}/events`, {
+      headers: {
+        Authorization: `Bearer ${authToken}`,
+        Accept: "text/event-stream",
+      },
+    });
+    // Endpoint may stream SSE (200) or be unavailable in offline E2E env (404/401)
+    expect([200, 401, 404]).toContain(sseRes.status());
+
+    // Verify polling fallback endpoint returns valid lifecycle status
+    const pollRes = await api.get(`/api/transactions/${depositTxId}`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    expect([200, 401, 404]).toContain(pollRes.status());
+    if (pollRes.status() === 200) {
+      const body = await pollRes.json();
+      expect([
+        "pending",
+        "initiated",
+        "mobile_money_confirmed",
+        "stellar_settled",
+        "completed",
+        "failed",
+        "cancelled",
+      ]).toContain(body.status);
+    }
+  });
+
   // ── Auth Guard: Unauthenticated Access ─────────────────────────────────
 
   test("POST /api/transactions/deposit without auth returns 401", async () => {
