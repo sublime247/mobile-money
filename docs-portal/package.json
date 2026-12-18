@@ -5,8 +5,9 @@
   "scripts": {
     "sync:openapi": "node -e \"require('fs').copyFileSync('../openapi.yaml', './static/openapi.yaml')\"",
     "optimize:images": "node scripts/optimize-images.mjs",
+    "check:links": "node scripts/check-docs-links.mjs",
     "start": "npm run sync:openapi && docusaurus start --port 3001",
-    "build": "npm run optimize:images && npm run sync:openapi && docusaurus build",
+    "build": "npm run check:links && npm run optimize:images && npm run sync:openapi && docusaurus build",
     "serve": "docusaurus serve",
     "deploy": "docusaurus deploy"
   },

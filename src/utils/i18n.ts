@@ -111,6 +111,15 @@ export function resolveLocaleFromRequest(req: Request): SupportedLocale {
     return resolveLocale(req.locale);
   }
 
+  const query = req.query as Record<string, unknown> | undefined;
+  const queryLang = query?.lang ?? query?.locale;
+  if (typeof queryLang === "string") {
+    const supportedQueryLocale = toSupportedLocale(queryLang);
+    if (supportedQueryLocale) {
+      return supportedQueryLocale;
+    }
+  }
+
   const header = req.headers["accept-language"];
   const headerValue = Array.isArray(header) ? header.join(",") : header;
 

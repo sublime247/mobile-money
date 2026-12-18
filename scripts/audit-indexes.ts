@@ -3,7 +3,9 @@
  *
  * Queries pg_indexes to verify that the expected composite indexes on the
  * transactions table are present in the connected PostgreSQL database.
- * Also reports any unused indexes that may be candidates for removal.
+ * Also reports any unused indexes that may be candidates for removal, and
+ * indexes on core high-write tables whose estimated bloat exceeds
+ * INDEX_REINDEX_BLOAT_THRESHOLD (default 0.3) — see issue #2665.
  *
  * Usage:
  *   tsx scripts/audit-indexes.ts
@@ -14,6 +16,18 @@
 
 import "dotenv/config";
 import { Pool } from "pg";
+import {
+  CORE_HIGH_WRITE_TABLES,
+  INDEX_BLOAT_STATS_QUERY,
+  IndexBloatEstimate,
+  IndexBloatStatsRow,
+  formatBloatCandidate,
+  selectBloatedIndexes,
+} from "../src/utils/indexBloat";
+
+const BLOAT_THRESHOLD = Number(
+  process.env.INDEX_REINDEX_BLOAT_THRESHOLD || "0.3",
+);
 
 const DATABASE_URL = process.env.DATABASE_URL;
 if (!DATABASE_URL) {
@@ -135,6 +149,16 @@ async function getUnusedIndexes(
   return result.rows;
 }
 
+async function getBloatedIndexes(
+  client: import("pg").PoolClient,
+): Promise<IndexBloatEstimate[]> {
+  const result = await client.query<IndexBloatStatsRow>(
+    INDEX_BLOAT_STATS_QUERY,
+    [[...CORE_HIGH_WRITE_TABLES], 0],
+  );
+  return selectBloatedIndexes(result.rows, BLOAT_THRESHOLD);
+}
+
 // ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
@@ -183,10 +207,27 @@ async function main() {
       }
     }
 
+    // ── Bloat check (issue #2665) ──────────────────────────────────────────
+    console.log(
+      `\n── Bloated indexes (estimated bloat >= ${(BLOAT_THRESHOLD * 100).toFixed(0)}%) ──`,
+    );
+
+    const bloatedRows = await getBloatedIndexes(client);
+    if (bloatedRows.length === 0) {
+      console.log("  No bloated indexes found on core high-write tables.");
+    } else {
+      for (const row of bloatedRows) {
+        console.log(`  ⚠  ${formatBloatCandidate(row)}`);
+      }
+      console.log(
+        "  Run `npm run reindex:bloated-indexes -- --dry-run` to preview maintenance.",
+      );
+    }
+
     // ── Summary ────────────────────────────────────────────────────────────
     console.log("\n── Summary ───────────────────────────────────────────────");
     console.log(
-      `  Required: ${REQUIRED_INDEXES.length}  |  Missing: ${missingCount}  |  Unused: ${unusedRows.length}`,
+      `  Required: ${REQUIRED_INDEXES.length}  |  Missing: ${missingCount}  |  Unused: ${unusedRows.length}  |  Bloated: ${bloatedRows.length}`,
     );
 
     if (missingCount > 0) {

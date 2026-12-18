@@ -56,6 +56,11 @@ import { createError } from "../middleware/errorHandler";
 import { sep08Service } from "../services/compliance/sep08";
 import { validateMemo } from "../utils/stellarValidators";
 import { validateWebhookUrl } from "../security/ssrf";
+import {
+  escapeCsvField,
+  neutralizeCsvFormula,
+  transactionRowToCsv,
+} from "../utils/csvExporter";
 
 const IDEMPOTENCY_TTL_HOURS = Number(
   process.env.IDEMPOTENCY_KEY_TTL_HOURS || 24,
@@ -1721,5 +1726,131 @@ export const batchStatusHandler = async (req: Request, res: Response) => {
         error: "Failed to fetch batch transaction status",
       },
     );
+  }
+};
+
+// ── Admin CSV Export (#2716) ───────────────────────────────────────────────
+
+export { neutralizeCsvFormula, escapeCsvField };
+
+export const ADMIN_CSV_EXPORT_HEADERS = [
+  "id",
+  "referenceNumber",
+  "type",
+  "amount",
+  "currency",
+  "phoneNumber",
+  "provider",
+  "status",
+  "notes",
+  "adminNotes",
+  "createdAt",
+] as const;
+
+export interface AdminExportFilterParams {
+  startDate?: string;
+  endDate?: string;
+  status?: string;
+  provider?: string;
+}
+
+/**
+ * Extracts and normalizes active filter query parameters for admin CSV export.
+ */
+export function parseAdminExportQuery(
+  query: Record<string, unknown>,
+): AdminExportFilterParams {
+  const readString = (key: string): string | undefined => {
+    const val = query[key];
+    if (typeof val === "string" && val.trim().length > 0) {
+      return val.trim();
+    }
+    return undefined;
+  };
+
+  return {
+    startDate: readString("startDate"),
+    endDate: readString("endDate"),
+    status: readString("status"),
+    provider: readString("provider"),
+  };
+}
+
+/**
+ * GET /api/v1/transactions/export-csv
+ * Streams RFC-4180 CSV rows with formula-injection neutralization while
+ * preserving active date range, status, and provider filters.
+ */
+export const exportTransactionsCsvHandler = async (
+  req: Request,
+  res: Response,
+) => {
+  try {
+    const filters = parseAdminExportQuery(
+      req.query as Record<string, unknown>,
+    );
+
+    const listFilters: TransactionListFilters = {
+      provider: filters.provider,
+      statuses: filters.status
+        ? (filters.status
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean) as TransactionStatus[])
+        : undefined,
+    };
+
+    const filenameParts = ["transactions"];
+    if (filters.startDate) filenameParts.push(filters.startDate);
+    if (filters.endDate) filenameParts.push(filters.endDate);
+    const filename = `${filenameParts.join("_")}.csv`;
+
+    res.status(200);
+    res.setHeader("Content-Type", "text/csv; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+
+    const headers = [...ADMIN_CSV_EXPORT_HEADERS];
+    res.write(`\uFEFF${headers.join(",")}\r\n`);
+
+    const batchSize = 500;
+    let offset = 0;
+
+    while (true) {
+      const rows = await transactionModel.list(
+        batchSize,
+        offset,
+        filters.startDate,
+        filters.endDate,
+        listFilters,
+      );
+
+      for (const row of rows) {
+        const line = transactionRowToCsv(
+          row as unknown as Record<string, unknown>,
+          headers,
+        ).replace(/\r?\n$/, "\r\n");
+        res.write(line);
+      }
+
+      if (rows.length < batchSize) {
+        break;
+      }
+      offset += batchSize;
+    }
+
+    res.end();
+    return res;
+  } catch (err) {
+    if (err && (err as any).code) throw err;
+    logger.error("Admin CSV export error:", err);
+    if (!res.headersSent) {
+      throw createError(
+        ERROR_CODES.INTERNAL_ERROR,
+        "Failed to export transactions CSV",
+        { error: "Failed to export transactions CSV" },
+      );
+    }
+    res.end();
+    return res;
   }
 };

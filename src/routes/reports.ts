@@ -47,6 +47,7 @@ interface ReconciliationReport {
 import { feeService } from "../services/feeService";
 import { ERROR_CODES } from "../constants/errorCodes";
 import { createError } from "../middleware/errorHandler";
+import { escapeCsvField } from "../utils/csvExporter";
 
 // Helper function to calculate fees using dynamic configuration
 const calculateFee = async (amount: number): Promise<number> => {
@@ -72,11 +73,14 @@ const formatCSV = async (report: ReconciliationReport): Promise<string> => {
     "Total Fees",
   ];
 
-  const rows = [headers.join(",")];
+  const formatRow = (cells: Array<string | number>): string =>
+    cells.map((cell) => escapeCsvField(cell)).join(",");
+
+  const rows = [formatRow(headers)];
 
   // Add summary row
   rows.push(
-    [
+    formatRow([
       report.period.start + " to " + report.period.end,
       "ALL",
       report.summary.totalTransactions.toString(),
@@ -85,14 +89,14 @@ const formatCSV = async (report: ReconciliationReport): Promise<string> => {
       report.summary.successRate.toString(),
       report.summary.totalVolume.toString(),
       report.summary.totalFees.toString(),
-    ].join(","),
+    ]),
   );
 
   // Add provider breakdown
   for (const [provider, data] of Object.entries(report.byProvider)) {
     const providerFee = await calculateFee(data.volume);
     rows.push(
-      [
+      formatRow([
         report.period.start + " to " + report.period.end,
         provider,
         data.count.toString(),
@@ -101,7 +105,7 @@ const formatCSV = async (report: ReconciliationReport): Promise<string> => {
         "",
         data.volume.toString(),
         providerFee.toString(),
-      ].join(","),
+      ]),
     );
   }
 
@@ -109,7 +113,7 @@ const formatCSV = async (report: ReconciliationReport): Promise<string> => {
   if (report.dailyBreakdown) {
     report.dailyBreakdown.forEach((day) => {
       rows.push(
-        [
+        formatRow([
           day.date,
           "ALL",
           day.totalTransactions.toString(),
@@ -120,7 +124,7 @@ const formatCSV = async (report: ReconciliationReport): Promise<string> => {
           ),
           day.totalVolume.toString(),
           day.totalFees.toString(),
-        ].join(","),
+        ]),
       );
     });
   }

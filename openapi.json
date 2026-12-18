@@ -2341,6 +2341,78 @@
         }
       }
     },
+    "/api/v1/accounting/float-forecast": {
+      "get": {
+        "tags": ["Accounting"],
+        "summary": "Get provider float and depletion forecasts",
+        "description": "Returns a 48-hour forecast based on the trailing seven days of withdrawal volume. Requires finance access.",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider float forecasts and depletion alerts"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Finance access required"
+          }
+        }
+      }
+    },
+    "/api/v1/sandbox/webhooks/simulate": {
+      "post": {
+        "tags": ["Sandbox"],
+        "summary": "Simulate a payment webhook in the sandbox",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "provider": {
+                    "type": "string"
+                  },
+                  "status": {
+                    "type": "string"
+                  },
+                  "targetUrl": {
+                    "type": "string",
+                    "format": "uri"
+                  },
+                  "amount": {
+                    "type": "string"
+                  },
+                  "currency": {
+                    "type": "string"
+                  },
+                  "transactionType": {
+                    "type": "string"
+                  },
+                  "secret": {
+                    "type": "string"
+                  }
+                },
+                "required": ["provider", "status", "targetUrl"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Webhook simulation result"
+          },
+          "400": {
+            "description": "Invalid request or failed simulation"
+          }
+        }
+      }
+    },
     "/api/v1/transactions/deposit": {
       "post": {
         "tags": ["Transactions"],
@@ -2981,6 +3053,41 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/transactions/{id}/receipt/json": {
+      "get": {
+        "tags": ["Transactions"],
+        "summary": "Get an itemized transaction receipt in JSON",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Transaction receipt with multi-currency fee breakdown"
+          },
+          "401": {
+            "description": "Authentication required"
+          },
+          "403": {
+            "description": "Access denied"
+          },
+          "404": {
+            "description": "Transaction not found"
           }
         }
       }
@@ -5675,6 +5782,84 @@
                 }
               }
             }
+          }
+        }
+      }
+    },
+    "/api/v1/moov/benin/collections": {
+      "post": {
+        "tags": ["Providers"],
+        "summary": "Initiate a Moov Africa Benin push USSD collection",
+        "description": "Sends a push USSD deposit prompt (XOF) to a Moov Benin subscriber.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "phoneNumber": {
+                    "type": "string"
+                  },
+                  "amount": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string"
+                      }
+                    ]
+                  },
+                  "reference": {
+                    "type": "string"
+                  },
+                  "description": {
+                    "type": "string"
+                  }
+                },
+                "required": ["phoneNumber", "amount"]
+              }
+            }
+          }
+        },
+        "responses": {
+          "202": {
+            "description": "Push USSD collection accepted or timed out awaiting status check"
+          },
+          "400": {
+            "description": "Missing or invalid phoneNumber / amount"
+          },
+          "422": {
+            "description": "Provider rejected collection request"
+          },
+          "502": {
+            "description": "Retryable upstream provider failure"
+          }
+        }
+      }
+    },
+    "/api/v1/moov/benin/collections/{reference}/status": {
+      "get": {
+        "tags": ["Providers"],
+        "summary": "Check Moov Africa Benin collection status",
+        "description": "Fallback status check for unconfirmed Moov Benin push USSD collections.",
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "name": "reference",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Current collection status"
+          },
+          "400": {
+            "description": "Missing reference parameter"
           }
         }
       }

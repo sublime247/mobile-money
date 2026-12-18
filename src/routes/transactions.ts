@@ -5,6 +5,7 @@ import { Router, Request, Response } from "express";
 import {
   cancelTransactionHandler,
   depositHandler,
+  exportTransactionsCsvHandler,
   getTransactionHandler,
   getTransactionHistoryHandler,
   listAmlAlertsHandler,
@@ -234,6 +235,14 @@ transactionRoutes.get(
   TimeoutPresets.quick,
   haltOnTimedout,
   searchTransactionsHandler,
+);
+
+transactionRoutes.get(
+  "/export-csv",
+  authenticateToken,
+  TimeoutPresets.medium,
+  haltOnTimedout,
+  exportTransactionsCsvHandler,
 );
 
 transactionRoutes.get(

@@ -4,22 +4,67 @@ import {
   APP_MAINTENANCE_MODE,
   INDEX_REINDEX_JOB_ENABLED,
   INDEX_REINDEX_MAX_ACTIVE_CONNECTIONS,
-  INDEX_REINDEX_MAX_SCAN_COUNT,
   INDEX_REINDEX_MIN_SIZE_MB,
 } from "../config/env";
+import {
+  CORE_HIGH_WRITE_TABLES,
+  INDEX_BLOAT_STATS_QUERY,
+  IndexBloatEstimate,
+  IndexBloatStatsRow,
+  formatBloatCandidate,
+  isWithinPeakHours,
+  parsePeakHours,
+  selectBloatedIndexes,
+} from "../utils/indexBloat";
 
-interface IndexCandidate {
-  schemaname: string;
-  tablename: string;
-  indexname: string;
-  size_bytes: number;
-  size_mb: number;
-  idx_scan: number;
-  last_activity: string;
+/** Default share of wasted space at which an index is reindexed. */
+export const DEFAULT_BLOAT_THRESHOLD = 0.3;
+/** Default peak-traffic window (UTC, end exclusive) during which REINDEX is skipped. */
+export const DEFAULT_PEAK_HOURS = "07-21";
+
+export interface IndexReindexOptions {
+  /** Print candidate indexes and their bloat ratio without running REINDEX. */
+  dryRun?: boolean;
+  /** Run REINDEX even during peak traffic hours. */
+  force?: boolean;
+  /** Bloat ratio (0..1) at or above which an index is a candidate. */
+  bloatThreshold?: number;
+  /** Peak-hours window "HH-HH" in UTC. */
+  peakHours?: string;
+  /** Tables to inspect; defaults to the core high-write tables. */
+  tables?: readonly string[];
+  /** Clock override for tests. */
+  now?: Date;
+}
+
+export interface IndexReindexResult {
+  status:
+    | "disabled"
+    | "maintenance"
+    | "replica"
+    | "busy"
+    | "peak_hours"
+    | "no_candidates"
+    | "dry_run"
+    | "completed";
+  candidates: IndexBloatEstimate[];
+  reindexed: string[];
 }
 
 function quoteIdentifier(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`;
+}
+
+function resolveThreshold(value: number | undefined): number {
+  const fromEnv = process.env.INDEX_REINDEX_BLOAT_THRESHOLD;
+  const threshold =
+    value ?? (fromEnv ? Number(fromEnv) : DEFAULT_BLOAT_THRESHOLD);
+  if (!(threshold > 0 && threshold < 1)) {
+    throw new Error(
+      `Index bloat threshold must be between 0 and 1 (exclusive), got ${threshold}`,
+    );
+  }
+  return threshold;
 }
 
 async function isPrimaryDatabase(): Promise<boolean> {
@@ -41,100 +86,124 @@ async function getActiveConnectionCount(): Promise<number> {
   return parseInt(result.rows[0]?.active_connections || "0", 10);
 }
 
-async function findBloatedIndexes(): Promise<IndexCandidate[]> {
-  const query = `
-    SELECT
-      s.schemaname,
-      s.tablename,
-      s.indexname,
-      pg_relation_size(i.indexrelid) AS size_bytes,
-      ROUND((pg_relation_size(i.indexrelid)::numeric / 1024 / 1024), 2) AS size_mb,
-      COALESCE(s.idx_scan, 0) AS idx_scan,
-      COALESCE(
-        GREATEST(s.last_idx_scan, s.last_idx_vacuum, s.last_idx_analyze),
-        '-infinity'::timestamp
-      ) AS last_activity
-    FROM pg_stat_user_indexes s
-    JOIN pg_index i ON i.indexrelid = s.indexrelid
-    WHERE s.schemaname = 'public'
-      AND NOT (i.indisprimary OR i.indisunique)
-      AND pg_relation_size(i.indexrelid) >= $1
-      AND COALESCE(s.idx_scan, 0) <= $2
-    ORDER BY pg_relation_size(i.indexrelid) DESC
-    LIMIT 20;
-  `;
-
-  const result = await pool.query<IndexCandidate>(query, [
+/**
+ * Queries pg_stat_user_indexes (joined with pg_stats / pg_stat_user_tables)
+ * for the core high-write tables and returns indexes whose estimated bloat
+ * meets `threshold`, worst first.
+ */
+export async function findBloatedIndexes(
+  threshold: number,
+  tables: readonly string[] = CORE_HIGH_WRITE_TABLES,
+): Promise<IndexBloatEstimate[]> {
+  const result = await pool.query<IndexBloatStatsRow>(INDEX_BLOAT_STATS_QUERY, [
+    [...tables],
     INDEX_REINDEX_MIN_SIZE_MB * 1024 * 1024,
-    INDEX_REINDEX_MAX_SCAN_COUNT,
   ]);
-
-  return result.rows.map((row) => ({
-    ...row,
-    size_bytes: Number(row.size_bytes),
-    size_mb: Number(row.size_mb),
-    idx_scan: Number(row.idx_scan),
-  }));
+  return selectBloatedIndexes(result.rows, threshold);
 }
 
-export async function runIndexReindexJob(): Promise<void> {
-  console.info("[index-reindex] Starting index reindex maintenance job");
+export async function runIndexReindexJob(
+  options: IndexReindexOptions = {},
+): Promise<IndexReindexResult> {
+  const dryRun = options.dryRun === true;
+  const force = options.force === true;
+  const result: IndexReindexResult = {
+    status: "completed",
+    candidates: [],
+    reindexed: [],
+  };
 
-  if (!INDEX_REINDEX_JOB_ENABLED) {
+  console.info(
+    `[index-reindex] Starting index reindex maintenance job${dryRun ? " (dry run)" : ""}`,
+  );
+
+  if (!INDEX_REINDEX_JOB_ENABLED && !dryRun) {
     console.info(
       "[index-reindex] Skipping because INDEX_REINDEX_JOB_ENABLED=false",
     );
-    return;
+    return { ...result, status: "disabled" };
   }
 
-  if (APP_MAINTENANCE_MODE) {
+  if (APP_MAINTENANCE_MODE && !dryRun) {
     console.info(
       "[index-reindex] Skipping because application maintenance mode is active",
     );
-    return;
+    return { ...result, status: "maintenance" };
   }
 
   try {
-    if (!(await isPrimaryDatabase())) {
-      console.info(
-        "[index-reindex] Skipping because this database is a replica",
-      );
-      return;
+    const threshold = resolveThreshold(options.bloatThreshold);
+
+    if (!dryRun) {
+      if (!(await isPrimaryDatabase())) {
+        console.info(
+          "[index-reindex] Skipping because this database is a replica",
+        );
+        return { ...result, status: "replica" };
+      }
+
+      const peakHoursValue =
+        options.peakHours ??
+        process.env.INDEX_REINDEX_PEAK_HOURS ??
+        DEFAULT_PEAK_HOURS;
+      const now = options.now ?? new Date();
+      if (isWithinPeakHours(now, parsePeakHours(peakHoursValue))) {
+        if (!force) {
+          console.info(
+            `[index-reindex] Skipping during peak traffic hours (${peakHoursValue} UTC); use --force to override`,
+          );
+          return { ...result, status: "peak_hours" };
+        }
+        console.info(
+          `[index-reindex] Peak traffic hours (${peakHoursValue} UTC) overridden by --force`,
+        );
+      }
+
+      const activeConnections = await getActiveConnectionCount();
+      if (activeConnections > INDEX_REINDEX_MAX_ACTIVE_CONNECTIONS) {
+        console.info(
+          `[index-reindex] Skipping due to active connections: ${activeConnections} > ${INDEX_REINDEX_MAX_ACTIVE_CONNECTIONS}`,
+        );
+        return { ...result, status: "busy" };
+      }
     }
 
-    const activeConnections = await getActiveConnectionCount();
-    if (activeConnections > INDEX_REINDEX_MAX_ACTIVE_CONNECTIONS) {
-      console.info(
-        `[index-reindex] Skipping due to active connections: ${activeConnections} > ${INDEX_REINDEX_MAX_ACTIVE_CONNECTIONS}`,
-      );
-      return;
-    }
+    const candidates = await findBloatedIndexes(
+      threshold,
+      options.tables ?? CORE_HIGH_WRITE_TABLES,
+    );
+    result.candidates = candidates;
 
-    const candidates = await findBloatedIndexes();
     if (candidates.length === 0) {
       console.info(
-        "[index-reindex] No bloated indexes eligible for reindexing",
+        `[index-reindex] No indexes above ${(threshold * 100).toFixed(0)}% estimated bloat`,
       );
-      return;
+      return { ...result, status: "no_candidates" };
     }
 
     console.info(
-      `[index-reindex] Found ${candidates.length} candidate index(es) for REINDEX`,
+      `[index-reindex] Found ${candidates.length} candidate index(es) at or above ${(threshold * 100).toFixed(0)}% estimated bloat`,
     );
+
+    if (dryRun) {
+      for (const candidate of candidates) {
+        console.info(`[index-reindex] [dry-run] ${formatBloatCandidate(candidate)}`);
+      }
+      console.info("[index-reindex] Dry run: no REINDEX statements executed");
+      return { ...result, status: "dry_run" };
+    }
 
     for (const index of candidates) {
       const qualifiedIndexName = `${quoteIdentifier(index.schemaname)}.${quoteIdentifier(
         index.indexname,
       )}`;
-      console.info(
-        `[index-reindex] Reindexing ${qualifiedIndexName} (${index.size_mb.toFixed(
-          2,
-        )} MB, scans=${index.idx_scan}, last_activity=${index.last_activity})`,
-      );
+      console.info(`[index-reindex] Reindexing ${formatBloatCandidate(index)}`);
       await pool.query(`REINDEX INDEX CONCURRENTLY ${qualifiedIndexName};`);
+      result.reindexed.push(qualifiedIndexName);
     }
 
     console.info("[index-reindex] Completed reindex maintenance job");
+    return result;
   } catch (error) {
     logger.error(
       "[index-reindex] Failed to complete reindex maintenance:",

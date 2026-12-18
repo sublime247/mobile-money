@@ -1,3 +1,16 @@
+/**
+ * OpenAPI generator and drift check.
+ *
+ *   npm run openapi:generate   Regenerate openapi.json and docs/openapi.json
+ *                              from the Zod route schemas.
+ *   npm run openapi:check      Fail (exit 1) when the committed spec differs
+ *                              from the one generated in memory, printing the
+ *                              exact paths that drifted (issue #2668), then
+ *                              check Express routes against documented paths.
+ *
+ * Check flags: --spec <file> compares one file instead of both committed
+ * specs; --spec-only skips the Express route scan.
+ */
 import * as fs from "fs";
 import * as path from "path";
 import yaml from "js-yaml";
@@ -193,6 +206,182 @@ export function checkOpenApiDrift(
   };
 }
 
+// ============================================================================
+// Committed spec vs Zod schemas drift check (issue #2668)
+// ============================================================================
+
+export const ROOT_SPEC_PATH = path.resolve(__dirname, "../openapi.json");
+export const DOCS_SPEC_PATH = path.resolve(__dirname, "../docs/openapi.json");
+
+export interface SpecDifference {
+  /** Location of the drift, e.g. `paths["/api/v1/fees"].get.responses["200"]`. */
+  path: string;
+  /**
+   * Relative to the committed file: `added` exists only in the spec generated
+   * from the Zod schemas, `removed` only in the committed file.
+   */
+  kind: "added" | "removed" | "changed";
+  committed?: unknown;
+  generated?: unknown;
+}
+
+export interface SpecDriftResult {
+  specPath: string;
+  inSync: boolean;
+  differences: SpecDifference[];
+}
+
+/**
+ * Text `npm run openapi:generate` writes. The drift check compares parsed
+ * JSON rather than bytes, because lint-staged runs Prettier on committed
+ * JSON files.
+ */
+export function serializeOpenApiDocument(doc: unknown): string {
+  return JSON.stringify(doc, null, 2) + "\n";
+}
+
+const IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+
+/** Formats path segments as a readable accessor: `a.b["/x/{id}"][0]`. */
+export function formatSpecPath(segments: Array<string | number>): string {
+  if (segments.length === 0) return "(root)";
+  return segments
+    .map((seg, i) => {
+      if (typeof seg === "number") return `[${seg}]`;
+      if (IDENTIFIER.test(seg)) return i === 0 ? seg : `.${seg}`;
+      return `[${JSON.stringify(seg)}]`;
+    })
+    .join("");
+}
+
+function kindOf(value: unknown): string {
+  if (value === null) return "null";
+  return Array.isArray(value) ? "array" : typeof value;
+}
+
+/**
+ * Structural diff between the committed spec and a freshly generated one.
+ * Object keys are compared without regard to order and reported in sorted
+ * order, so the output is deterministic.
+ */
+export function diffOpenApiSpecs(
+  committed: unknown,
+  generated: unknown,
+  segments: Array<string | number> = [],
+  out: SpecDifference[] = [],
+): SpecDifference[] {
+  const committedKind = kindOf(committed);
+  const generatedKind = kindOf(generated);
+
+  if (committedKind !== generatedKind) {
+    out.push({ path: formatSpecPath(segments), kind: "changed", committed, generated });
+    return out;
+  }
+
+  if (committedKind === "array") {
+    const a = committed as unknown[];
+    const b = generated as unknown[];
+    for (let i = 0; i < Math.max(a.length, b.length); i++) {
+      const next = [...segments, i];
+      if (i >= a.length) {
+        out.push({ path: formatSpecPath(next), kind: "added", generated: b[i] });
+      } else if (i >= b.length) {
+        out.push({ path: formatSpecPath(next), kind: "removed", committed: a[i] });
+      } else {
+        diffOpenApiSpecs(a[i], b[i], next, out);
+      }
+    }
+    return out;
+  }
+
+  if (committedKind === "object") {
+    const a = committed as Record<string, unknown>;
+    const b = generated as Record<string, unknown>;
+    const keys = Array.from(new Set([...Object.keys(a), ...Object.keys(b)])).sort();
+    for (const key of keys) {
+      const next = [...segments, key];
+      const inA = Object.prototype.hasOwnProperty.call(a, key);
+      const inB = Object.prototype.hasOwnProperty.call(b, key);
+      if (!inA) {
+        out.push({ path: formatSpecPath(next), kind: "added", generated: b[key] });
+      } else if (!inB) {
+        out.push({ path: formatSpecPath(next), kind: "removed", committed: a[key] });
+      } else {
+        diffOpenApiSpecs(a[key], b[key], next, out);
+      }
+    }
+    return out;
+  }
+
+  if (committed !== generated) {
+    out.push({ path: formatSpecPath(segments), kind: "changed", committed, generated });
+  }
+  return out;
+}
+
+/**
+ * Compares a committed spec file with the document generated in memory from
+ * the Zod route schemas.
+ */
+export function checkSpecDrift(
+  specPath: string,
+  generated: unknown = generateOpenAPIDocument(),
+): SpecDriftResult {
+  if (!fs.existsSync(specPath)) {
+    return {
+      specPath,
+      inSync: false,
+      differences: [{ path: "(root)", kind: "added", generated }],
+    };
+  }
+
+  // Round-trip through JSON so `undefined` values in the generated document
+  // compare the same way they are written to disk.
+  const normalizedGenerated = JSON.parse(serializeOpenApiDocument(generated));
+  const committed = JSON.parse(fs.readFileSync(specPath, "utf-8"));
+  const differences = diffOpenApiSpecs(committed, normalizedGenerated);
+
+  return { specPath, inSync: differences.length === 0, differences };
+}
+
+function preview(value: unknown): string {
+  const json = JSON.stringify(value);
+  if (json === undefined) return "undefined";
+  return json.length > 80 ? `${json.slice(0, 77)}...` : json;
+}
+
+/** Human-readable report of spec drift, one line per difference. */
+export function formatSpecDriftReport(
+  result: SpecDriftResult,
+  maxLines = 50,
+): string {
+  const rel = path.relative(process.cwd(), result.specPath) || result.specPath;
+  if (result.inSync) return `✅ ${rel} matches the Zod route schemas.`;
+
+  const lines = [`❌ ${rel} is out of date with the Zod route schemas.`];
+  for (const d of result.differences.slice(0, maxLines)) {
+    if (d.kind === "added") {
+      lines.push(`  + ${d.path}: ${preview(d.generated)} (in schemas, missing from spec)`);
+    } else if (d.kind === "removed") {
+      lines.push(`  - ${d.path}: ${preview(d.committed)} (in spec, no longer in schemas)`);
+    } else {
+      lines.push(`  ~ ${d.path}: ${preview(d.committed)} → ${preview(d.generated)}`);
+    }
+  }
+  if (result.differences.length > maxLines) {
+    lines.push(`  ... and ${result.differences.length - maxLines} more difference(s)`);
+  }
+  lines.push("  Run `npm run openapi:generate` and commit the result.");
+  return lines.join("\n");
+}
+
+function argValue(flag: string): string | undefined {
+  const inline = process.argv.find((a) => a.startsWith(`${flag}=`));
+  if (inline) return inline.slice(flag.length + 1);
+  const i = process.argv.indexOf(flag);
+  return i >= 0 ? process.argv[i + 1] : undefined;
+}
+
 /**
  * Main execution function
  */
@@ -200,6 +389,34 @@ export async function main() {
   const isCheckMode = process.argv.includes("--check");
 
   if (isCheckMode) {
+    // 1. Committed spec files vs the spec generated in memory from Zod.
+    console.log("🔍 Comparing committed OpenAPI spec with Zod route schemas...");
+    const generatedDoc = generateOpenAPIDocument();
+    const customSpec = argValue("--spec");
+    const specPaths = customSpec
+      ? [path.resolve(process.cwd(), customSpec)]
+      : [ROOT_SPEC_PATH, DOCS_SPEC_PATH];
+
+    let specDrift = false;
+    for (const specPath of specPaths) {
+      const result = checkSpecDrift(specPath, generatedDoc);
+      const report = formatSpecDriftReport(result);
+      if (result.inSync) {
+        console.log(report);
+      } else {
+        specDrift = true;
+        console.error(report);
+      }
+    }
+    if (specDrift) {
+      process.exit(1);
+    }
+
+    if (process.argv.includes("--spec-only")) {
+      process.exit(0);
+    }
+
+    // 2. Express routes vs documented paths.
     console.log("🔍 Scanning Express routes and checking OpenAPI drift...");
 
     // Bootstrap test env to safely load app
@@ -290,11 +507,11 @@ export async function main() {
   console.log("Generating OpenAPI specifications...");
   const doc = generateOpenAPIDocument();
 
-  const rootJsonDest = path.resolve(__dirname, "../openapi.json");
-  const docsJsonDest = path.resolve(__dirname, "../docs/openapi.json");
+  const rootJsonDest = ROOT_SPEC_PATH;
+  const docsJsonDest = DOCS_SPEC_PATH;
 
-  fs.writeFileSync(rootJsonDest, JSON.stringify(doc, null, 2) + "\n");
-  fs.writeFileSync(docsJsonDest, JSON.stringify(doc, null, 2) + "\n");
+  fs.writeFileSync(rootJsonDest, serializeOpenApiDocument(doc));
+  fs.writeFileSync(docsJsonDest, serializeOpenApiDocument(doc));
 
   console.log("✅ Generated openapi.json at", rootJsonDest);
   console.log("✅ Generated docs/openapi.json at", docsJsonDest);

@@ -174,3 +174,77 @@ describe(".env.docker", () => {
     }
   });
 });
+
+describe("Ingestion services Docker hardening & compose config (#2707)", () => {
+  const compose = loadCompose("docker-compose.yml");
+
+  it("defines ingest-node and ingest-go services in docker-compose.yml with /healthz healthchecks", () => {
+    for (const svc of ["ingest-node", "ingest-go"]) {
+      const service = compose.services[svc];
+      expect(service).toBeDefined();
+      expect(service.build).toMatchObject({
+        context: `./${svc}`,
+        dockerfile: "Dockerfile",
+      });
+      const dependsOn = service.depends_on as Record<
+        string,
+        { condition?: string }
+      >;
+      expect(dependsOn.redis.condition).toBe("service_healthy");
+      expect(service.healthcheck?.test).toBeDefined();
+      expect(JSON.stringify(service.healthcheck?.test)).toContain("/healthz");
+    }
+  });
+
+  it("hardens ingest-node/Dockerfile with multi-stage build, pinned base, non-root UID/GID, and /healthz HEALTHCHECK", () => {
+    const dockerfile = fs.readFileSync(
+      path.join(__dirname, "..", "ingest-node", "Dockerfile"),
+      "utf8",
+    );
+    const stages = dockerfile.split(/^FROM /m).slice(1);
+    expect(stages.length).toBeGreaterThanOrEqual(3);
+
+    const production = stages[stages.length - 1];
+    expect(production).toContain("AS production");
+    expect(production).not.toMatch(/^node:20-alpine\b/);
+    expect(production).toMatch(/^node:\d+\.\d+\.\d+-alpine\d+\.\d+/);
+    expect(production).toMatch(/^USER 1001:1001$/m);
+    expect(production).toMatch(/^HEALTHCHECK\b/m);
+    expect(production).toContain("/healthz");
+  });
+
+  it("hardens ingest-go/Dockerfile with multi-stage build, pinned base, non-root UID/GID, and /healthz HEALTHCHECK", () => {
+    const dockerfile = fs.readFileSync(
+      path.join(__dirname, "..", "ingest-go", "Dockerfile"),
+      "utf8",
+    );
+    const stages = dockerfile.split(/^FROM /m).slice(1);
+    expect(stages.length).toBeGreaterThanOrEqual(2);
+
+    const builder = stages[0];
+    const production = stages[stages.length - 1];
+    expect(builder).toMatch(/^golang:\d+\.\d+\.\d+-alpine\d+\.\d+/);
+    expect(production).toContain("AS production");
+    expect(production).toMatch(/^alpine:\d+\.\d+\.\d+/);
+    expect(production).toMatch(/^USER 1001:1001$/m);
+    expect(production).toMatch(/^HEALTHCHECK\b/m);
+    expect(production).toContain("/healthz");
+  });
+
+  it("excludes .git, test files, and dev/build artifacts in ingest-node/.dockerignore and ingest-go/.dockerignore", () => {
+    const nodeIgnore = fs.readFileSync(
+      path.join(__dirname, "..", "ingest-node", ".dockerignore"),
+      "utf8",
+    );
+    expect(nodeIgnore).toContain(".git");
+    expect(nodeIgnore).toContain("node_modules");
+    expect(nodeIgnore).toContain("**/*.test.ts");
+
+    const goIgnore = fs.readFileSync(
+      path.join(__dirname, "..", "ingest-go", ".dockerignore"),
+      "utf8",
+    );
+    expect(goIgnore).toContain(".git");
+    expect(goIgnore).toContain("*_test.go");
+  });
+});
