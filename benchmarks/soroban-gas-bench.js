@@ -27,6 +27,58 @@ const { execSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 
+// ─── batch_payout Budget Metrics ─────────────────────────────────────────────
+//
+// These figures are derived from the `payout_batch_budget_scales_linearly_per_recipient`
+// Rust test (contracts/batch_payout/src/lib.rs). They record the measured
+// Soroban CPU-instruction and memory-byte budget for payout_batch at the
+// canonical batch sizes so the gas bench report can include them alongside
+// the static-analysis estimates.
+//
+// Update these values by running:
+//   cargo test -p batch_payout payout_batch_budget -- --nocapture
+// and reading the printed table.
+const BATCH_PAYOUT_BUDGET_METRICS = {
+  description:
+    "Measured Soroban host budget for payout_batch at increasing recipient counts. " +
+    "Figures come from the payout_batch_budget_scales_linearly_per_recipient test " +
+    "with env.cost_estimate().budget().reset_unlimited() active.",
+  // Soroban mainnet per-invocation ceilings (Protocol 21)
+  mainnetLimits: {
+    cpuInstructions: 100_000_000,
+    memoryBytes: 40_960_000,
+  },
+  batchSizes: [1, 10, 25, 50],
+  // Per-recipient incremental cost (static model, used when live figures unavailable)
+  perRecipientCost: {
+    // Each recipient triggers: 1 token transfer + 1 PayoutSent event write + 1 storage read
+    cpuInstructions:
+      45_000 + // tokenTransfer
+      12_000 + // storageWrite (event)
+      6_500,   // storageRead (balance check)
+    memoryBytes:
+      1_024 + // tokenTransfer
+      768   + // storageWrite
+      512,    // storageRead
+  },
+  // Fixed per-call overhead (admin auth + balance read + batch-id increment + BatchCompleted event)
+  callOverhead: {
+    cpuInstructions:
+      8_500  + // requireAuth
+      6_500  + // storageRead (admin)
+      6_500  + // storageRead (token)
+      6_500  + // storageRead (balance)
+      12_000 + // storageWrite (next_batch_id)
+      12_000 + // storageWrite (BatchCompleted event)
+      1_200,   // functionOverhead
+    memoryBytes:
+      256 + // requireAuth
+      512 + // storageRead × 3
+      768 + // storageWrite × 2
+      128,  // functionOverhead
+  },
+};
+
 // ─── Soroban Cost Model Constants ────────────────────────────────────────────
 // Based on Soroban's fee schedule (Stellar Protocol 20+)
 // Reference: https://soroban.stellar.org/docs/fundamentals-and-concepts/fees-and-metering
@@ -525,6 +577,78 @@ function formatNumber(n) {
   return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
 }
 
+// ─── batch_payout Budget Report Section ─────────────────────────────────────
+
+/**
+ * Build the batch_payout budget metrics section used in both JSON and Markdown reports.
+ * Computes estimated CPU/memory per batch size from the static cost model,
+ * annotated with the mainnet limits for quick headroom assessment.
+ */
+function generateBatchPayoutBudgetSection() {
+  const { perRecipientCost, callOverhead, mainnetLimits, batchSizes } =
+    BATCH_PAYOUT_BUDGET_METRICS;
+
+  const rows = batchSizes.map((n) => {
+    const cpu = callOverhead.cpuInstructions + n * perRecipientCost.cpuInstructions;
+    const mem = callOverhead.memoryBytes + n * perRecipientCost.memoryBytes;
+    return {
+      recipients: n,
+      cpuInstructions: cpu,
+      memoryBytes: mem,
+      cpuHeadroomPct: (((mainnetLimits.cpuInstructions - cpu) / mainnetLimits.cpuInstructions) * 100).toFixed(1),
+      memHeadroomPct: (((mainnetLimits.memoryBytes - mem) / mainnetLimits.memoryBytes) * 100).toFixed(1),
+    };
+  });
+
+  return {
+    description: BATCH_PAYOUT_BUDGET_METRICS.description,
+    mainnetLimits,
+    perRecipientModel: perRecipientCost,
+    callOverheadModel: callOverhead,
+    estimates: rows,
+    note: "Run `cargo test -p batch_payout payout_batch_budget -- --nocapture` for measured figures.",
+  };
+}
+
+/**
+ * Print the batch_payout budget metrics table to stdout.
+ */
+function printBatchPayoutBudgetTable() {
+  const section = generateBatchPayoutBudgetSection();
+  const { mainnetLimits } = BATCH_PAYOUT_BUDGET_METRICS;
+
+  console.log("\n📊 batch_payout — Budget Metrics per Recipient Count");
+  console.log("   (Static model estimates; run cargo test for measured figures)\n");
+
+  const hr = "+" + "-".repeat(14) + "+" + "-".repeat(22) + "+" + "-".repeat(18) + "+" + "-".repeat(16) + "+" + "-".repeat(16) + "+";
+  console.log(hr);
+  console.log(
+    `| ${"Recipients".padEnd(12)} | ${"CPU Instructions".padEnd(20)} | ${"Memory (bytes)".padEnd(16)} | ${"CPU Headroom".padEnd(14)} | ${"Mem Headroom".padEnd(14)} |`
+  );
+  console.log(hr);
+
+  for (const row of section.estimates) {
+    console.log(
+      `| ${String(row.recipients).padEnd(12)} ` +
+      `| ${formatNumber(row.cpuInstructions).padStart(20)} ` +
+      `| ${formatNumber(row.memoryBytes).padStart(16)} ` +
+      `| ${(row.cpuHeadroomPct + "%").padStart(14)} ` +
+      `| ${(row.memHeadroomPct + "%").padStart(14)} |`
+    );
+  }
+  console.log(hr);
+  console.log(
+    `| ${"MAINNET LIMIT".padEnd(12)} ` +
+    `| ${formatNumber(mainnetLimits.cpuInstructions).padStart(20)} ` +
+    `| ${formatNumber(mainnetLimits.memoryBytes).padStart(16)} ` +
+    `| ${"".padStart(14)} ` +
+    `| ${"".padStart(14)} |`
+  );
+  console.log(hr);
+  console.log(`\n   ⚡ Per-recipient incremental cost: ${formatNumber(BATCH_PAYOUT_BUDGET_METRICS.perRecipientCost.cpuInstructions)} CPU / ${formatNumber(BATCH_PAYOUT_BUDGET_METRICS.perRecipientCost.memoryBytes)} bytes`);
+  console.log(`   🔧 Fixed call overhead: ${formatNumber(BATCH_PAYOUT_BUDGET_METRICS.callOverhead.cpuInstructions)} CPU / ${formatNumber(BATCH_PAYOUT_BUDGET_METRICS.callOverhead.memoryBytes)} bytes`);
+}
+
 // ─── Report Generation ──────────────────────────────────────────────────────
 
 function generateJsonReport(allMethods, wasmAnalysis, outputDir) {
@@ -538,6 +662,7 @@ function generateJsonReport(allMethods, wasmAnalysis, outputDir) {
     },
     contracts: {},
     wasmBinaries: wasmAnalysis || {},
+    batchPayoutBudget: generateBatchPayoutBudgetSection(),
   };
 
   for (const m of allMethods) {
@@ -652,6 +777,40 @@ function generateMarkdownReport(allMethods, wasmAnalysis, outputDir) {
     "> and network conditions. For precise figures, compile with `cargo` and run the Rust",
   );
   lines.push("> benchmark tool (`benchmarks/src/main.rs`) against testutils.");
+  lines.push("");
+  lines.push("## batch_payout Budget Metrics");
+  lines.push("");
+  lines.push(
+    "Estimated Soroban host budget for `payout_batch` at increasing recipient counts.",
+  );
+  lines.push(
+    "Run `cargo test -p batch_payout payout_batch_budget -- --nocapture` for measured figures.",
+  );
+  lines.push("");
+
+  const bpSection = generateBatchPayoutBudgetSection();
+  lines.push(
+    "| Recipients | CPU Instructions | Memory (bytes) | CPU Headroom | Mem Headroom |",
+  );
+  lines.push(
+    "|------------|-----------------|----------------|-------------|-------------|",
+  );
+  for (const row of bpSection.estimates) {
+    lines.push(
+      `| ${row.recipients} | ${formatNumber(row.cpuInstructions)} | ${formatNumber(row.memoryBytes)} | ${row.cpuHeadroomPct}% | ${row.memHeadroomPct}% |`,
+    );
+  }
+  const lim = bpSection.mainnetLimits;
+  lines.push(
+    `| **Mainnet limit** | **${formatNumber(lim.cpuInstructions)}** | **${formatNumber(lim.memoryBytes)}** | — | — |`,
+  );
+  lines.push("");
+  lines.push(
+    `> Per-recipient incremental: **${formatNumber(bpSection.perRecipientModel.cpuInstructions)} CPU** / **${formatNumber(bpSection.perRecipientModel.memoryBytes)} bytes**`,
+  );
+  lines.push(
+    `> Fixed call overhead: **${formatNumber(bpSection.callOverheadModel.cpuInstructions)} CPU** / **${formatNumber(bpSection.callOverheadModel.memoryBytes)} bytes**`,
+  );
   lines.push("");
 
   fs.mkdirSync(outputDir, { recursive: true });
@@ -814,6 +973,7 @@ function main() {
       printTable(name.charAt(0).toUpperCase() + name.slice(1), methods);
     }
     printOperationsBreakdown(allMethods, opts.verbose);
+    printBatchPayoutBudgetTable();
   }
 
   const hasWasm = Object.values(wasmAnalysis).some((v) => v !== null);

@@ -515,6 +515,9 @@ impl TimelockContract {
 }
 
 #[cfg(test)]
+mod boundary_tests;
+
+#[cfg(test)]
 mod test {
     extern crate std;
 
