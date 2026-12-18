@@ -277,17 +277,47 @@ const sendAmountInput = typeof document !== "undefined" ? document.getElementByI
 const sendCurrencySelect = typeof document !== "undefined" ? document.getElementById("calc-send-currency") : null;
 const receiveAmountInput = typeof document !== "undefined" ? document.getElementById("calc-receive-amount") : null;
 const receiveAssetSelect = typeof document !== "undefined" ? document.getElementById("calc-receive-asset") : null;
+const swapButton = typeof document !== "undefined" ? document.getElementById("calc-swap-btn") : null;
+const sendLabel = typeof document !== "undefined" ? document.getElementById("calc-send-label") : null;
+const receiveLabel = typeof document !== "undefined" ? document.getElementById("calc-receive-label") : null;
 
 const rateDisplay = typeof document !== "undefined" ? document.getElementById("rate-display") : null;
 const feeDisplay = typeof document !== "undefined" ? document.getElementById("fee-display") : null;
 const finalDisplay = typeof document !== "undefined" ? document.getElementById("final-display") : null;
 
-function calculateConversion() {
-  if (!sendAmountInput || !sendCurrencySelect || !receiveAssetSelect) return;
+let isReversedDirection = false;
 
-  const sendAmt = parseFloat(sendAmountInput.value) || 0;
-  const sendCurrency = sendCurrencySelect.value;
-  const receiveAsset = receiveAssetSelect.value;
+function toggleCalcDirection() {
+  isReversedDirection = !isReversedDirection;
+  const btn = typeof document !== "undefined" ? document.getElementById("calc-swap-btn") : swapButton;
+  const sLabel = typeof document !== "undefined" ? document.getElementById("calc-send-label") : sendLabel;
+  const rLabel = typeof document !== "undefined" ? document.getElementById("calc-receive-label") : receiveLabel;
+
+  if (btn) {
+    btn.setAttribute("aria-pressed", isReversedDirection ? "true" : "false");
+  }
+  if (sLabel && rLabel) {
+    sLabel.textContent = isReversedDirection ? "You Send (Crypto)" : "You Send";
+    rLabel.textContent = isReversedDirection ? "Recipient Gets (Fiat)" : "Recipient Gets";
+  }
+  calculateConversion();
+  return isReversedDirection;
+}
+
+function calculateConversion() {
+  const sAmtInput = typeof document !== "undefined" ? document.getElementById("calc-send-amount") : sendAmountInput;
+  const sCurrSelect = typeof document !== "undefined" ? document.getElementById("calc-send-currency") : sendCurrencySelect;
+  const rAmtInput = typeof document !== "undefined" ? document.getElementById("calc-receive-amount") : receiveAmountInput;
+  const rAssetSelect = typeof document !== "undefined" ? document.getElementById("calc-receive-asset") : receiveAssetSelect;
+  const rDisplay = typeof document !== "undefined" ? document.getElementById("rate-display") : rateDisplay;
+  const fDisplay = typeof document !== "undefined" ? document.getElementById("fee-display") : feeDisplay;
+  const finDisplay = typeof document !== "undefined" ? document.getElementById("final-display") : finalDisplay;
+
+  if (!sAmtInput || !sCurrSelect || !rAssetSelect) return;
+
+  const sendAmt = parseFloat(sAmtInput.value) || 0;
+  const sendCurrency = sCurrSelect.value;
+  const receiveAsset = rAssetSelect.value;
 
   const config = RATES[sendCurrency];
   if (!config) return;
@@ -295,22 +325,30 @@ function calculateConversion() {
   const rate = config[receiveAsset] || 0;
   const fee = sendAmt * 0.015;
   const netAmt = Math.max(0, sendAmt - fee);
-  const receiveVal = netAmt * rate;
+  const receiveVal = isReversedDirection
+    ? (rate > 0 ? netAmt / rate : 0)
+    : netAmt * rate;
 
   const formattedFee = fee.toFixed(2);
   const formattedReceiveVal = receiveVal.toFixed(2);
+  const sourceUnit = isReversedDirection ? receiveAsset : sendCurrency;
+  const targetUnit = isReversedDirection ? sendCurrency : receiveAsset;
 
-  if (rateDisplay) {
-    rateDisplay.textContent = config.rateStr.replace("USDC", receiveAsset);
+  if (rDisplay) {
+    if (isReversedDirection && rate > 0) {
+      rDisplay.textContent = `1 ${receiveAsset} = ${(1 / rate).toFixed(2)} ${sendCurrency}`;
+    } else {
+      rDisplay.textContent = config.rateStr.replace("USDC", receiveAsset);
+    }
   }
-  if (feeDisplay) {
-    feeDisplay.textContent = `${formattedFee} ${sendCurrency}`;
+  if (fDisplay) {
+    fDisplay.textContent = `${formattedFee} ${sourceUnit}`;
   }
-  if (receiveAmountInput) {
-    receiveAmountInput.value = formattedReceiveVal;
+  if (rAmtInput) {
+    rAmtInput.value = formattedReceiveVal;
   }
-  if (finalDisplay) {
-    finalDisplay.textContent = `${formattedReceiveVal} ${receiveAsset}`;
+  if (finDisplay) {
+    finDisplay.textContent = `${formattedReceiveVal} ${targetUnit}`;
   }
 }
 
@@ -326,8 +364,19 @@ if (sendCurrencySelect) {
 if (receiveAssetSelect) {
   receiveAssetSelect.addEventListener("change", calculateConversion);
 }
-
+if (swapButton) {
+  swapButton.addEventListener("click", toggleCalcDirection);
+}
 if (typeof document !== "undefined") {
+  document.addEventListener("keydown", (event) => {
+    if (event.altKey && (event.key === "s" || event.key === "S")) {
+      const btn = document.getElementById("calc-swap-btn");
+      if (btn) {
+        event.preventDefault();
+        toggleCalcDirection();
+      }
+    }
+  });
   calculateConversion();
 }
 
@@ -340,6 +389,7 @@ if (typeof module !== "undefined" && module.exports) {
     parseThemeParams,
     applyDynamicStyles,
     calculateConversion,
+    toggleCalcDirection,
     RATES,
   };
 }

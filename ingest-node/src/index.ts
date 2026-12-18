@@ -22,6 +22,11 @@
  *                       (default: callbacks:dlq; needs REDIS_ENABLED)
  *   WEBHOOK_SECRET    — HMAC-SHA256 key; when set, /ingest requires a valid
  *                       X-Signature or X-Hub-Signature-256 header
+ *   MAX_INFLIGHT_EVENTS — High-water mark for concurrent in-flight publishes
+ *                       before returning HTTP 503 with Retry-After: 5 (default: 1000)
+ *   BACKPRESSURE_LOW_WATER_MARK — Recovery threshold below which 503 clears
+ *                       (default: 80% of MAX_INFLIGHT_EVENTS)
+ *   BACKPRESSURE_RETRY_AFTER_SECONDS — Retry-After header seconds on 503 (default: 5)
  *
  * Redis Connection Pool:
  *   - Maintains 2-20 connections by default
@@ -44,6 +49,7 @@ import {
 import fastifyRateLimit from "@fastify/rate-limit";
 import { randomUUID } from "crypto";
 import { hasValidSignature } from "./signature";
+import { BackpressureGuard } from "./backpressure";
 
 // ---------------------------------------------------------------------------
 // Config
@@ -63,6 +69,28 @@ const DLQ_KEY = process.env.DLQ_KEY || "callbacks:dlq";
 const REDIS_POOL_SIZE = parseInt(process.env.REDIS_POOL_SIZE || "10");
 const REDIS_POOL_MIN = parseInt(process.env.REDIS_POOL_MIN || "2");
 const REDIS_POOL_MAX = parseInt(process.env.REDIS_POOL_MAX || "20");
+
+// Backpressure configuration (#2706)
+const MAX_INFLIGHT_EVENTS = parseInt(process.env.MAX_INFLIGHT_EVENTS || "1000", 10);
+const BACKPRESSURE_LOW_WATER_MARK = process.env.BACKPRESSURE_LOW_WATER_MARK
+  ? parseInt(process.env.BACKPRESSURE_LOW_WATER_MARK, 10)
+  : undefined;
+const BACKPRESSURE_RETRY_AFTER_SECONDS = parseInt(
+  process.env.BACKPRESSURE_RETRY_AFTER_SECONDS || "5",
+  10,
+);
+
+const backpressure = new BackpressureGuard({
+  highWaterMark: Number.isFinite(MAX_INFLIGHT_EVENTS) ? MAX_INFLIGHT_EVENTS : 1000,
+  lowWaterMark:
+    BACKPRESSURE_LOW_WATER_MARK !== undefined &&
+    Number.isFinite(BACKPRESSURE_LOW_WATER_MARK)
+      ? BACKPRESSURE_LOW_WATER_MARK
+      : undefined,
+  retryAfterSeconds: Number.isFinite(BACKPRESSURE_RETRY_AFTER_SECONDS)
+    ? BACKPRESSURE_RETRY_AFTER_SECONDS
+    : 5,
+});
 
 // ---------------------------------------------------------------------------
 // Prometheus metrics
@@ -127,6 +155,29 @@ const ingestDlqWritesTotal = new Counter({
   help: "Total number of events written to the dead-letter queue",
   registers: [register],
 });
+
+const ingestInflightEvents = new Gauge({
+  name: "ingest_inflight_events",
+  help: "Current number of in-flight events being published",
+  registers: [register],
+});
+
+const ingestBackpressureRejectionsTotal = new Counter({
+  name: "ingest_backpressure_rejections_total",
+  help: "Total number of ingest requests rejected with 503 due to backpressure",
+  registers: [register],
+});
+
+const ingestBackpressureSaturated = new Gauge({
+  name: "ingest_backpressure_saturated",
+  help: "1 when ingest-node backpressure guard is saturated, 0 otherwise",
+  registers: [register],
+});
+
+function syncBackpressureMetrics(): void {
+  ingestInflightEvents.set(backpressure.getInFlight());
+  ingestBackpressureSaturated.set(backpressure.isSaturated() ? 1 : 0);
+}
 
 // ---------------------------------------------------------------------------
 // Payload schema
@@ -475,6 +526,24 @@ if (WEBHOOK_SECRET) {
 app.post<{ Body: unknown }>("/ingest", async (req, reply) => {
   const requestStart = process.hrtime.bigint();
   const receivedAt = new Date().toISOString();
+
+  if (!backpressure.tryAcquire()) {
+    syncBackpressureMetrics();
+    ingestBackpressureRejectionsTotal.inc();
+    ingestRequestsTotal.inc({ status_code: "503" });
+    const totalNs = Number(process.hrtime.bigint() - requestStart);
+    ingestRequestDurationSeconds.observe({ status_code: "503" }, totalNs / 1e9);
+    const retryAfter = backpressure.getRetryAfterSeconds();
+    return reply
+      .header("Retry-After", String(retryAfter))
+      .status(503)
+      .send({
+        error: "Service overloaded",
+        retry_after: retryAfter,
+      });
+  }
+  syncBackpressureMetrics();
+
   try {
     // --- Parse + validate ---
     const parseStart = process.hrtime.bigint();
@@ -531,14 +600,18 @@ app.post<{ Body: unknown }>("/ingest", async (req, reply) => {
     ingestRequestDurationSeconds.observe({ status_code: "500" }, totalNs / 1e9);
     console.error("[ingest-node] unexpected error:", err);
     return reply.status(500).send({ error: "Internal server error" });
+  } finally {
+    backpressure.release();
+    syncBackpressureMetrics();
   }
 });
 
-app.get("/health", async (_req, reply) => {
+const healthHandler = async (_req: unknown, reply: any) => {
   const health: any = {
     status: "ok",
     runtime: "node",
     timestamp: new Date().toISOString(),
+    backpressure: backpressure.getStats(),
   };
 
   // Add Redis pool stats if enabled
@@ -562,7 +635,10 @@ app.get("/health", async (_req, reply) => {
   }
 
   return reply.status(200).send(health);
-});
+};
+
+app.get("/health", healthHandler);
+app.get("/healthz", healthHandler);
 
 app.get("/metrics", async (_req, reply) => {
   reply.header("Content-Type", register.contentType);
