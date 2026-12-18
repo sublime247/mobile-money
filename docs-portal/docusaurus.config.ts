@@ -22,7 +22,7 @@ const config: Config = {
   projectName: "mobile-money",
 
   onBrokenLinks: "throw",
-  onBrokenMarkdownLinks: "warn",
+  onBrokenMarkdownLinks: "throw",
 
   i18n: {
     defaultLocale: "en",

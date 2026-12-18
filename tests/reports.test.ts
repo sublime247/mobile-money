@@ -29,6 +29,13 @@ jest.mock("../src/middleware/timeout", () => ({
 
 import { redisClient } from "../src/config/redis";
 import { reportsRoutes } from "../src/routes/reports";
+import {
+  escapeCsvField,
+  neutralizeCsvFormula,
+  parseTransactionExportFilters,
+  buildTransactionExportQuery,
+} from "../src/utils/csvExporter";
+import { parseAdminExportQuery } from "../src/controllers/transactionController";
 
 function createApp() {
   const app = express();
@@ -235,5 +242,70 @@ describe("Reports Routes", () => {
       3600,
       expect.any(String),
     );
+  });
+
+  it("neutralizes CSV formula injection prefixes (=, +, -, @) in reconciliation CSV output", async () => {
+    mockQuery.mockResolvedValue({
+      rows: [
+        {
+          provider: "=CMD|' /C calc'!A0",
+          status: "completed",
+          date: "2026-03-01",
+          count: "1",
+          volume: "100",
+        },
+      ],
+    });
+    const app = createApp();
+
+    const res = await request(app)
+      .get(
+        "/api/reports/reconciliation?startDate=2026-03-01&endDate=2026-03-01&format=csv",
+      )
+      .set("X-API-Key", adminApiKey);
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain("'=CMD|' /C calc'!A0");
+  });
+});
+
+describe("CSV Formula-Injection Neutralization & Filter Preservation (#2716)", () => {
+  it("prefixes cells starting with =, +, -, and @ with a single quote", () => {
+    expect(neutralizeCsvFormula("=SUM(A1:A10)")).toBe("'=SUM(A1:A10)");
+    expect(neutralizeCsvFormula("+1+2")).toBe("'+1+2");
+    expect(neutralizeCsvFormula("-2+3")).toBe("'-2+3");
+    expect(neutralizeCsvFormula("@SUM(1+1)")).toBe("'@SUM(1+1)");
+    expect(neutralizeCsvFormula("normal text")).toBe("normal text");
+  });
+
+  it("applies RFC-4180 quoting together with formula neutralization in escapeCsvField", () => {
+    expect(escapeCsvField("=HYPERLINK(\"http://evil\",\"click\")")).toBe(
+      `"'=HYPERLINK(""http://evil"",""click"")"`,
+    );
+    expect(escapeCsvField("+237670000000")).toBe("'+237670000000");
+    expect(escapeCsvField("-refund, note")).toBe(`"'-refund, note"`);
+    expect(escapeCsvField("@operator")).toBe("'@operator");
+    expect(escapeCsvField(null)).toBe("");
+  });
+
+  it("preserves active date range, status, and provider filter query params", () => {
+    const query = {
+      startDate: "2026-03-01",
+      endDate: "2026-03-31",
+      status: "completed",
+      provider: "mtn",
+    };
+
+    const parsedAdmin = parseAdminExportQuery(query);
+    expect(parsedAdmin).toEqual(query);
+
+    const exportFilters = parseTransactionExportFilters(query);
+    const { text, values } = buildTransactionExportQuery(exportFilters);
+
+    expect(text).toContain("status = $1");
+    expect(text).toContain("provider = $2");
+    expect(text).toContain("created_at >= $3");
+    expect(text).toContain("created_at <= $4");
+    expect(values).toEqual(["completed", "mtn", "2026-03-01", "2026-03-31"]);
   });
 });

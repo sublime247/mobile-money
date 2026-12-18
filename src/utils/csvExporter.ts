@@ -165,6 +165,19 @@ export function parseTransactionExportFilters(
   };
 }
 
+const CSV_FORMULA_PREFIX_REGEX = /^[=+\-@]/;
+
+/**
+ * Neutralizes potential CSV formula injection (DDE/spreadsheet formulas)
+ * by prefixing values starting with =, +, -, or @ with a single quote.
+ */
+export function neutralizeCsvFormula(value: string): string {
+  if (CSV_FORMULA_PREFIX_REGEX.test(value)) {
+    return `'${value}`;
+  }
+  return value;
+}
+
 export function escapeCsvField(value: unknown): string {
   if (value === null || value === undefined) {
     return "";
@@ -174,29 +187,21 @@ export function escapeCsvField(value: unknown): string {
     return value.toISOString();
   }
 
-  if (Array.isArray(value)) {
-    const formatted = value.map((item) => String(item)).join("|");
-    if (
-      formatted.includes(",") ||
-      formatted.includes('"') ||
-      formatted.includes("\n") ||
-      formatted.includes("\r")
-    ) {
-      return `"${formatted.replace(/"/g, '""')}"`;
-    }
-    return formatted;
-  }
+  const rawString = Array.isArray(value)
+    ? value.map((item) => String(item)).join("|")
+    : String(value);
 
-  const stringValue = String(value);
+  const safeValue = neutralizeCsvFormula(rawString);
+
   if (
-    stringValue.includes(",") ||
-    stringValue.includes('"') ||
-    stringValue.includes("\n") ||
-    stringValue.includes("\r")
+    safeValue.includes(",") ||
+    safeValue.includes('"') ||
+    safeValue.includes("\n") ||
+    safeValue.includes("\r")
   ) {
-    return `"${stringValue.replace(/"/g, '""')}"`;
+    return `"${safeValue.replace(/"/g, '""')}"`;
   }
-  return stringValue;
+  return safeValue;
 }
 
 export function normalizeHeaderKey(header: string): string {
