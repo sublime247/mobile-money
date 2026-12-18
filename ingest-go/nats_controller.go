@@ -142,8 +142,18 @@ func (c *natsController) waitForConnection(attempt, maxAttempts int) error {
 	return fmt.Errorf("nats not connected after %d retries", maxAttempts)
 }
 
-func (c *natsController) Publish(subject string, data []byte) error {
+func newNATSMessage(subject string, data []byte, requestID string) *nats.Msg {
+	msg := nats.NewMsg(subject)
+	msg.Data = data
+	if requestID != "" {
+		msg.Header.Set("X-Request-ID", requestID)
+	}
+	return msg
+}
+
+func (c *natsController) Publish(subject string, data []byte, requestID string) error {
 	const publishRetries = 3
+	msg := newNATSMessage(subject, data, requestID)
 
 	for attempt := 1; attempt <= publishRetries; attempt++ {
 		c.mu.RLock()
@@ -158,7 +168,7 @@ func (c *natsController) Publish(subject string, data []byte) error {
 			continue
 		}
 
-		_, err := js.Publish(subject, data)
+		_, err := js.PublishMsg(msg)
 		if err == nil {
 			return nil
 		}
@@ -188,4 +198,24 @@ func (c *natsController) Close() {
 		c.nc = nil
 		c.js = nil
 	}
+}
+
+// Drain closes subscriptions and waits for in-flight handlers before closing
+// the connection. A nil or already-closed connection is a no-op.
+func (c *natsController) Drain() error {
+	c.mu.Lock()
+	nc := c.nc
+	c.nc = nil
+	c.js = nil
+	c.mu.Unlock()
+	if nc == nil {
+		return nil
+	}
+	if err := nc.Drain(); err != nil {
+		c.mu.Lock()
+		c.nc = nc
+		c.mu.Unlock()
+		return fmt.Errorf("nats drain: %w", err)
+	}
+	return nil
 }

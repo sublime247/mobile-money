@@ -21,3 +21,22 @@ Runway divides current float by the trailing one-hour average debit rate
 expressed per hour. Positive balances with zero or missing debit rates have
 no estimate. An empty balance shows zero runway and triggers the alert even
 without a debit rate. The alert also fires below 24 projected hours.
+
+## Dashboard provisioning
+
+`grafana/provisioning/dashboards/dashboards.yaml` provisions JSON dashboards from
+`/etc/grafana/provisioning/dashboards/definitions`. Mount the dashboard JSON files
+from `monitoring/` and `monitoring/dashboards/` into that directory (or update the
+provider path) so Grafana loads them on startup.
+
+The Prometheus datasource placeholder used by these dashboards is
+`${DS_PROMETHEUS}` (input name `DS_PROMETHEUS`). When importing manually, select
+the Prometheus datasource that scrapes the service `/metrics` endpoint.
+
+## CI validation
+
+`tests/monitoring/grafanaDashboards.test.ts` runs in the normal Jest suite and
+fails on invalid dashboard JSON, duplicate panel IDs, invalid datasource
+placeholders, empty PromQL targets, or metric names that are not defined in
+`src/monitoring/metrics.ts` / `src/utils/metrics.ts` or declared as Prometheus
+recording rules / documented exporter metrics.
