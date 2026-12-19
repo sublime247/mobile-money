@@ -939,6 +939,9 @@ sep24Router.post("/withdraw", requireSep24Auth, sep24Limiter, withdrawHandler);
 sep24Router.get("/interactive/deposit", async (req: Request, res: Response) => {
   res.setHeader("Content-Type", "text/html; charset=utf-8");
 
+  const cspNonce =
+    typeof res.locals?.cspNonce === "string" ? res.locals.cspNonce : undefined;
+
   const transactionId = req.query.transaction_id
     ? String(req.query.transaction_id)
     : undefined;
@@ -954,6 +957,7 @@ sep24Router.get("/interactive/deposit", async (req: Request, res: Response) => {
         renderSep24ExpiredSessionPage({
           transactionId,
           renewUrl: `/sep24/interactive/renew/${transactionId}`,
+          nonce: cspNonce,
         }),
       );
     }
@@ -965,7 +969,7 @@ sep24Router.get("/interactive/deposit", async (req: Request, res: Response) => {
   const amount = req.query.amount ? String(req.query.amount) : undefined;
 
   if (!merchantId || !amount) {
-    return res.send(renderSep24InteractivePage());
+    return res.send(renderSep24InteractivePage({ nonce: cspNonce }));
   }
 
   try {
@@ -990,6 +994,7 @@ sep24Router.get("/interactive/deposit", async (req: Request, res: Response) => {
     return res.send(
       renderSep24InteractivePage({
         qrSectionHtml: renderOrangeMoneyQrSection(qr),
+        nonce: cspNonce,
       }),
     );
   } catch (error: any) {
@@ -998,7 +1003,7 @@ sep24Router.get("/interactive/deposit", async (req: Request, res: Response) => {
       "[SEP-24] Failed to render Orange Money QR section",
     );
     // Never fail the interactive page because of a provider-specific embed.
-    return res.send(renderSep24InteractivePage());
+    return res.send(renderSep24InteractivePage({ nonce: cspNonce }));
   }
 });
 
