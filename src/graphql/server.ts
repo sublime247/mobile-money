@@ -148,7 +148,11 @@ export async function startApolloServer(
         // Build base context from HTTP request, then overlay WS auth
         const base = buildGraphqlContext(req as Request);
         if (jwtClaims) {
-          base.auth = { authenticated: true, subject: jwtClaims.userId };
+          base.auth = {
+            authenticated: true,
+            subject: jwtClaims.userId,
+            role: jwtClaims.role,
+          };
         }
         return base;
       },
