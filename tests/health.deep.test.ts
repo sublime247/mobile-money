@@ -1,5 +1,5 @@
 /**
- * Isolated test for GET /health/deep (issue #1998).
+ * Isolated test for GET /health/deep (issue #1998, auth+redaction #2680).
  *
  * Mounts only src/routes/health.ts in a bare express app and mocks its
  * dependencies (database pool, redis client, provider health checker,
@@ -10,6 +10,8 @@
  */
 import express from "express";
 import request from "supertest";
+
+const ADMIN_KEY = "test-admin-key";
 
 jest.mock("../src/config/database", () => ({
   pool: {
@@ -23,6 +25,10 @@ jest.mock("../src/config/redis", () => ({
     isOpen: true,
     ping: jest.fn(),
   },
+}));
+
+jest.mock("../src/config/env", () => ({
+  ADMIN_API_KEY: "test-admin-key",
 }));
 
 jest.mock("../src/services/mobilemoney/providers/healthCheck", () => ({
@@ -41,7 +47,7 @@ jest.mock("@stellar/stellar-sdk", () => ({
 import { pool } from "../src/config/database";
 import { redisClient } from "../src/config/redis";
 import { checkMobileMoneyHealth } from "../src/services/mobilemoney/providers/healthCheck";
-import healthRouter from "../src/routes/health";
+import healthRouter, { redactConnectionStrings } from "../src/routes/health";
 
 function buildApp() {
   const app = express();
@@ -49,10 +55,28 @@ function buildApp() {
   return app;
 }
 
+function deepRequest(app: express.Express) {
+  return request(app).get("/health/deep").set("X-API-Key", ADMIN_KEY);
+}
+
 describe("GET /health/deep", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     (redisClient as any).isOpen = true;
+  });
+
+  it("returns 401 without a valid X-API-Key", async () => {
+    const res = await request(buildApp()).get("/health/deep");
+
+    expect(res.status).toBe(401);
+  });
+
+  it("returns 401 with the wrong X-API-Key", async () => {
+    const res = await request(buildApp())
+      .get("/health/deep")
+      .set("X-API-Key", "wrong-key");
+
+    expect(res.status).toBe(401);
   });
 
   it("returns 200 healthy when database and redis are up", async () => {
@@ -63,7 +87,7 @@ describe("GET /health/deep", () => {
       providers: { mtn: { status: "up", responseTime: 42 } },
     });
 
-    const res = await request(buildApp()).get("/health/deep");
+    const res = await deepRequest(buildApp());
 
     expect(res.status).toBe(200);
     expect(res.body.status).toBe("healthy");
@@ -86,12 +110,29 @@ describe("GET /health/deep", () => {
     mockRoot.mockResolvedValue({});
     (checkMobileMoneyHealth as jest.Mock).mockResolvedValue({ providers: {} });
 
-    const res = await request(buildApp()).get("/health/deep");
+    const res = await deepRequest(buildApp());
 
     expect(res.status).toBe(503);
     expect(res.body.status).toBe("unhealthy");
     expect(res.body.components.database.status).toBe("down");
     expect(res.body.components.database.error).toBe("connection refused");
+  });
+
+  it("redacts credentials embedded in a connection-string-shaped error", async () => {
+    (pool.query as jest.Mock).mockRejectedValue(
+      new Error(
+        "could not connect to postgres://dbuser:s3cr3t@db.internal:5432/app",
+      ),
+    );
+    (redisClient.ping as jest.Mock).mockResolvedValue("PONG");
+    mockRoot.mockResolvedValue({});
+    (checkMobileMoneyHealth as jest.Mock).mockResolvedValue({ providers: {} });
+
+    const res = await deepRequest(buildApp());
+
+    expect(res.body.components.database.error).not.toContain("s3cr3t");
+    expect(res.body.components.database.error).not.toContain("dbuser");
+    expect(res.body.components.database.error).toContain("postgres://***:***@");
   });
 
   it("returns 503 when redis is not connected", async () => {
@@ -100,7 +141,7 @@ describe("GET /health/deep", () => {
     mockRoot.mockResolvedValue({});
     (checkMobileMoneyHealth as jest.Mock).mockResolvedValue({ providers: {} });
 
-    const res = await request(buildApp()).get("/health/deep");
+    const res = await deepRequest(buildApp());
 
     expect(res.status).toBe(503);
     expect(res.body.status).toBe("unhealthy");
@@ -113,7 +154,7 @@ describe("GET /health/deep", () => {
     mockRoot.mockRejectedValue(new Error("timeout"));
     (checkMobileMoneyHealth as jest.Mock).mockResolvedValue({ providers: {} });
 
-    const res = await request(buildApp()).get("/health/deep");
+    const res = await deepRequest(buildApp());
 
     expect(res.status).toBe(200);
     expect(res.body.status).toBe("healthy");
@@ -132,7 +173,7 @@ describe("GET /health/deep", () => {
       },
     });
 
-    const res = await request(buildApp()).get("/health/deep");
+    const res = await deepRequest(buildApp());
 
     expect(res.status).toBe(200);
     expect(res.body.components.providers.mtn.status).toBe("down");
@@ -147,9 +188,23 @@ describe("GET /health/deep", () => {
     mockRoot.mockResolvedValue({});
     (checkMobileMoneyHealth as jest.Mock).mockRejectedValue(new Error("boom"));
 
-    const res = await request(buildApp()).get("/health/deep");
+    const res = await deepRequest(buildApp());
 
     expect(res.status).toBe(200);
     expect(res.body.components.providers).toEqual({});
+  });
+});
+
+describe("redactConnectionStrings", () => {
+  it("masks credentials in a connection-string-shaped substring", () => {
+    expect(
+      redactConnectionStrings("redis://default:hunter2@cache.internal:6379 unreachable"),
+    ).toBe("redis://***:***@cache.internal:6379 unreachable");
+  });
+
+  it("leaves messages without embedded credentials unchanged", () => {
+    expect(redactConnectionStrings("connection refused")).toBe(
+      "connection refused",
+    );
   });
 });
