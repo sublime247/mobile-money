@@ -41,6 +41,7 @@ import {
   getTransactionResolutionTrends,
   getDisputeResolutionTrends,
 } from "../services/metrics";
+import { getTransactionStageQuantiles } from "../monitoring/metrics";
 import { dlqInspectorHandler } from "../queue/dlq";
 import {
   triggerManualTransfer,
@@ -2352,6 +2353,18 @@ router.get(
         logger.error("Error checking database health:", err);
       }
 
+      // Stage latency breakdown (#2686). Currently reports whatever has
+      // been recorded against `transaction_stage_duration_seconds`; no
+      // code path in this codebase records it yet (see the comment on
+      // that histogram in src/monitoring/metrics.ts), so today this is
+      // an empty/zeroed breakdown until a real stage pipeline exists.
+      let stageLatency = {};
+      try {
+        stageLatency = await getTransactionStageQuantiles();
+      } catch (err) {
+        logger.error("Error computing transaction stage latency:", err);
+      }
+
       res.json({
         status: "healthy",
         timestamp,
@@ -2359,6 +2372,7 @@ router.get(
         queue,
         redis,
         database,
+        stageLatency,
       });
     } catch (err) {
       logger.error("Health check error:", err);
