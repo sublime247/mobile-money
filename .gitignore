@@ -30,6 +30,7 @@ pacts/*.json
 # ── Logs & Reports ────────────────────────────────
 logs/
 reports/
+!tests/reports/
 *.log
 pact.log
 *.pact.log
