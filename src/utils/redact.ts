@@ -14,6 +14,9 @@
  */
 
 export const REDACTED = "[REDACTED]";
+export const CIRCULAR_REF = "[Circular]";
+export const MAX_DEPTH_EXCEEDED = "[MaxDepth]";
+export const DEFAULT_REDACT_MAX_DEPTH = 5;
 
 /**
  * Patterns that identify sensitive field names.
@@ -124,47 +127,20 @@ function tryParseJson(
   }
 }
 
-/**
- * Core recursive redaction function.
- *
- * @param value   - Any value to redact.
- * @param _key    - The field name under which this value lives (used by the
- *                  parent call to decide whether to redact).
- * @returns A deep clone of `value` with sensitive fields replaced.
- */
-export function redact(value: unknown, _key?: string): unknown {
+export interface RedactOptions {
+  /** Maximum object/array nesting depth to traverse (default: 5). */
+  maxDepth?: number;
+}
+
+function redactInternal(
+  value: unknown,
+  depth: number,
+  maxDepth: number,
+  ancestors: WeakSet<object>,
+): unknown {
   // ── Null / undefined ──────────────────────────────────────────────────────
   if (value === null || value === undefined) {
     return value;
-  }
-
-  // ── Error objects ─────────────────────────────────────────────────────────
-  // Serialize to a plain object so the recursive walk can inspect its fields.
-  if (value instanceof Error) {
-    const plain: Record<string, unknown> = {
-      name: value.name,
-      message: value.message,
-      stack: value.stack,
-    };
-    // Copy any enumerable extra properties (e.g. code, statusCode, details).
-    for (const k of Object.keys(value as unknown as Record<string, unknown>)) {
-      plain[k] = (value as unknown as Record<string, unknown>)[k];
-    }
-    return redact(plain);
-  }
-
-  // ── Arrays ────────────────────────────────────────────────────────────────
-  if (Array.isArray(value)) {
-    return value.map((item) => redact(item));
-  }
-
-  // ── Plain objects ─────────────────────────────────────────────────────────
-  if (typeof value === "object") {
-    const result: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      result[k] = isSensitiveKey(k) ? REDACTED : redact(v, k);
-    }
-    return result;
   }
 
   // ── Strings ───────────────────────────────────────────────────────────────
@@ -173,11 +149,98 @@ export function redact(value: unknown, _key?: string): unknown {
   if (typeof value === "string") {
     const parsed = tryParseJson(value);
     if (parsed !== null) {
-      return JSON.stringify(redact(parsed));
+      return JSON.stringify(
+        redactInternal(parsed, depth, maxDepth, ancestors),
+      );
     }
     return value;
   }
 
-  // ── Primitives (number, boolean, bigint, symbol) ──────────────────────────
-  return value;
+  // ── Primitives (number, boolean, bigint, symbol, function) ────────────────
+  if (typeof value !== "object") {
+    return value;
+  }
+
+  // ── Circular reference guard ──────────────────────────────────────────────
+  if (ancestors.has(value)) {
+    return CIRCULAR_REF;
+  }
+
+  // ── Depth guard ───────────────────────────────────────────────────────────
+  if (depth > maxDepth) {
+    return MAX_DEPTH_EXCEEDED;
+  }
+
+  ancestors.add(value);
+  try {
+    // ── Error objects ───────────────────────────────────────────────────────
+    if (value instanceof Error) {
+      const errorRecord = value as Error & Record<string, unknown>;
+      const result: Record<string, unknown> = {
+        name: value.name,
+        message: value.message,
+        stack: value.stack,
+      };
+      if (errorRecord.cause !== undefined) {
+        result.cause = redactInternal(
+          errorRecord.cause,
+          depth + 1,
+          maxDepth,
+          ancestors,
+        );
+      }
+      for (const k of Object.keys(errorRecord)) {
+        result[k] = isSensitiveKey(k)
+          ? REDACTED
+          : redactInternal(errorRecord[k], depth + 1, maxDepth, ancestors);
+      }
+      return result;
+    }
+
+    // ── Date / RegExp ───────────────────────────────────────────────────────
+    if (value instanceof Date) {
+      return value.toISOString();
+    }
+    if (value instanceof RegExp) {
+      return value.toString();
+    }
+
+    // ── Arrays ──────────────────────────────────────────────────────────────
+    if (Array.isArray(value)) {
+      return value.map((item) =>
+        redactInternal(item, depth + 1, maxDepth, ancestors),
+      );
+    }
+
+    // ── Plain objects ───────────────────────────────────────────────────────
+    const result: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      result[k] = isSensitiveKey(k)
+        ? REDACTED
+        : redactInternal(v, depth + 1, maxDepth, ancestors);
+    }
+    return result;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+/**
+ * Core recursive redaction function.
+ *
+ * @param value   - Any value to redact.
+ * @param _keyOrOptions - Field name (legacy signature) or {@link RedactOptions}.
+ * @returns A deep clone of `value` with sensitive fields replaced.
+ */
+export function redact(
+  value: unknown,
+  _keyOrOptions?: string | RedactOptions,
+): unknown {
+  const maxDepth =
+    typeof _keyOrOptions === "object" &&
+    _keyOrOptions !== null &&
+    typeof _keyOrOptions.maxDepth === "number"
+      ? _keyOrOptions.maxDepth
+      : DEFAULT_REDACT_MAX_DEPTH;
+  return redactInternal(value, 0, maxDepth, new WeakSet<object>());
 }
