@@ -162,7 +162,13 @@ export function maskNationalId(value: unknown): string {
   return REDACTION_PLACEHOLDER;
 }
 
-function scrubInlineString(text: string, maskPii: boolean): string {
+/**
+ * Scrubs secrets embedded inline in free-text (exception messages, stack
+ * traces, log lines) rather than held as a structured field value. Exported
+ * so callers outside the logger — e.g. Sentry's `beforeSend` (#2683) — can
+ * apply the same inline-secret patterns to text they did not originate.
+ */
+export function scrubInlineString(text: string, maskPii: boolean): string {
   if (isExplicitlyHashedValue(text)) {
     return text;
   }
