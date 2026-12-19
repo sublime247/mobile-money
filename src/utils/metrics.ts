@@ -505,3 +505,12 @@ export const backupVerifyLastSuccessTimestamp = new Gauge({
   help: "Unix timestamp (seconds) of the last successful automated PostgreSQL backup verification",
   registers: [register],
 });
+
+// ─── Sliding Window Rate Limiter Metrics (Issue #2676) ───────────────────────
+
+export const rateLimiterFailOpenTotal = new Counter({
+  name: "rate_limiter_fail_open_total",
+  help: "Total number of requests allowed through without rate limiting because Redis was unreachable",
+  labelNames: ["limiter"],
+  registers: [register],
+});

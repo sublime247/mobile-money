@@ -571,10 +571,14 @@ describe("Chaos: HTTP behaviour while Redis is unavailable", () => {
       expect((await request(app).get(route)).status).toBe(200);
     }
     // Proves the limiters really talk to Redis, so the outage runs below
-    // exercise their failure paths.
+    // exercise their failure paths. The sliding-window limiter now runs its
+    // ZREMRANGEBYSCORE/ZADD/ZCARD/PEXPIRE steps as a single atomic EVAL
+    // instead of MULTI/EXEC (#2676), so EVAL appears twice (token-bucket +
+    // sliding-window) and EXEC no longer appears at all.
     expect(server.received).toEqual(
-      expect.arrayContaining(["EVAL", "EXEC", "INCR", "PEXPIRE", "SETEX"]),
+      expect.arrayContaining(["EVAL", "INCR", "PEXPIRE", "SETEX"]),
     );
+    expect(server.received.filter((cmd: string) => cmd === "EVAL").length).toBe(2);
   });
 
   describe.each(outages)("when Redis $name", ({ begin, end }) => {

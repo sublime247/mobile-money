@@ -1,4 +1,5 @@
 import { withFilter } from "graphql-subscriptions";
+import { isAdminRole } from "../services/loginAnomaly";
 import {
   SubscriptionChannels,
   transactionChannel,
@@ -10,6 +11,32 @@ import {
   type BulkImportJobUpdatedPayload,
   type TypedPubSub,
 } from "./subscriptions";
+
+/**
+ * True when `context.auth` may see a dispute it does not own: an admin, or
+ * a connection authenticated via the shared GRAPHQL_API_KEY (no per-user
+ * `role` claim at all — that's a trusted server-to-server integration, not
+ * an end-user WS client).
+ */
+export function canSeeAnyDispute(context: any): boolean {
+  const auth = context?.auth;
+  return !auth?.role || isAdminRole(auth.role);
+}
+
+/**
+ * Strict tenant/user isolation for dispute events (issue #2674): a
+ * per-user WS connection only receives disputes it reported or is
+ * assigned to, unless its JWT role is an admin role.
+ */
+export function ownsDispute(
+  context: any,
+  payload: { reportedBy?: string | null; assignedTo?: string | null },
+): boolean {
+  if (canSeeAnyDispute(context)) return true;
+  const subject = context?.auth?.subject;
+  if (!subject) return false;
+  return payload.reportedBy === subject || payload.assignedTo === subject;
+}
 
 // ---------------------------------------------------------------------------
 // Payload formatters
@@ -156,20 +183,29 @@ export function createSubscriptionResolvers(pubsub: TypedPubSub) {
       },
 
       // ── disputeCreated ──────────────────────────────────────────────────
+      // Tenant/user isolation (#2674): a per-user WS connection only sees
+      // disputes it reported, unless its JWT role is an admin role.
       disputeCreated: {
-        subscribe: (_parent: unknown, _args: unknown, context: any) => {
-          if (!context?.auth?.authenticated) {
-            throw new Error("UNAUTHENTICATED: valid authToken required");
-          }
-          return pubsub.asyncIterator<DisputeCreatedPayload>(
-            SubscriptionChannels.DISPUTE_CREATED,
-          );
-        },
+        subscribe: withFilter(
+          (_parent: unknown, _args: unknown, context: any) => {
+            if (!context?.auth?.authenticated) {
+              throw new Error("UNAUTHENTICATED: valid authToken required");
+            }
+            return pubsub.asyncIterator<DisputeCreatedPayload>(
+              SubscriptionChannels.DISPUTE_CREATED,
+            );
+          },
+          (payload: DisputeCreatedPayload, _variables: unknown, context: any) =>
+            ownsDispute(context, payload),
+        ),
         resolve: (payload: DisputeCreatedPayload) =>
           formatDisputePayload(payload),
       },
 
       // ── disputeUpdated ──────────────────────────────────────────────────
+      // Tenant/user isolation (#2674): a per-user WS connection only sees
+      // updates to disputes it reported or is assigned to, unless its JWT
+      // role is an admin role.
       disputeUpdated: {
         subscribe: withFilter(
           (_parent: unknown, _args: unknown, context: any) => {
@@ -180,9 +216,9 @@ export function createSubscriptionResolvers(pubsub: TypedPubSub) {
               SubscriptionChannels.DISPUTE_UPDATED,
             );
           },
-          (payload: any, variables: any) => {
-            if (!variables?.id) return true;
-            return payload?.id === variables.id;
+          (payload: any, variables: any, context: any) => {
+            if (variables?.id && payload?.id !== variables.id) return false;
+            return ownsDispute(context, payload);
           },
         ),
         resolve: (payload: DisputeUpdatedPayload) =>

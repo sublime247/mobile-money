@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from "express";
+import { ZodError } from "zod";
 import { ErrorResponse } from "../types/api";
 import { ERROR_CODES, getHttpStatus } from "../constants/errorCodes";
 import { getLocalizedMessage } from "../locales/messages";
@@ -10,6 +11,19 @@ import {
   PROBLEM_CONTENT_TYPE,
 } from "../utils/problemDetails";
 import { isQueryCanceledError } from "../config/databaseErrors";
+
+/** A single field-level validation failure, mapped from a Zod issue. */
+interface ValidationIssue {
+  field: string;
+  message: string;
+}
+
+function zodIssuesToValidationErrors(err: ZodError): ValidationIssue[] {
+  return err.issues.map((issue) => ({
+    field: issue.path.join(".") || "(root)",
+    message: issue.message,
+  }));
+}
 
 /**
  * Extended Error interface with error-specific properties.
@@ -132,11 +146,27 @@ export const createError = (
  * Mount this middleware after all other middleware and route handlers.
  */
 export const errorHandler = (
-  err: AppError,
+  rawErr: AppError | ZodError,
   req: Request,
   res: Response,
   _next: NextFunction,
 ) => {
+  // Zod validation failures arrive as a raw ZodError (see
+  // src/middleware/validation.ts); normalize to an AppError so the rest of
+  // this handler's code/status/message logic applies uniformly, and carry
+  // the per-field issues through as `validationErrors` for both response
+  // formats below.
+  let validationErrors: ValidationIssue[] | undefined;
+  let err: AppError;
+  if (rawErr instanceof ZodError) {
+    validationErrors = zodIssuesToValidationErrors(rawErr);
+    err = new Error("Validation error") as AppError;
+    err.code = ERROR_CODES.INVALID_INPUT;
+    err.statusCode = 400;
+  } else {
+    err = rawErr;
+  }
+
   const responseWithLocals = res as Response & {
     locals?: Record<string, unknown>;
   };
@@ -162,6 +192,7 @@ export const errorHandler = (
   const englishMessage = getLocalizedMessage(errorCode, "en");
 
   const requestId = err.requestId || (req as any).requestId || undefined;
+  const correlationId = (req as any).correlationId || requestId || undefined;
 
   logger.error(
     {
@@ -193,22 +224,34 @@ export const errorHandler = (
   const details = extractLegacyDetails(err);
 
   // ------------------------------------------------------------------
-  // RFC-7807 response — served when client explicitly requests it
+  // RFC-7807 response — served when the client explicitly requests it, or
+  // for any /v2/ route (those default to problem+json regardless of Accept).
   // ------------------------------------------------------------------
   const acceptHeader = req.headers["accept"] ?? "";
-  const wantsProblemJson = acceptHeader.includes(PROBLEM_CONTENT_TYPE);
+  const path = req.originalUrl || req.url || "/";
+  const wantsProblemJson =
+    acceptHeader.includes(PROBLEM_CONTENT_TYPE) || path.startsWith("/v2/");
 
   if (wantsProblemJson) {
     const extensions: Record<string, unknown> = {};
     if (process.env.NODE_ENV !== "production" && details && Object.keys(details).length > 0) {
       extensions["details"] = details;
     }
+    if (validationErrors) {
+      extensions["errors"] = validationErrors;
+    }
+    if (correlationId !== undefined) {
+      extensions["correlationId"] = correlationId;
+    }
+    // Backward-compatible `error` field: some existing clients key off this
+    // field regardless of response format.
+    extensions["error"] = err.message || englishMessage;
 
     const problemBody = buildProblemDetails(
       errorCode,
       statusCode,
       err.message || englishMessage,
-      req.originalUrl || req.url || "/",
+      path,
       requestId,
       extensions,
     );
@@ -223,7 +266,12 @@ export const errorHandler = (
   // ------------------------------------------------------------------
   // Legacy response — preserves backward compatibility
   // ------------------------------------------------------------------
-  const body: ErrorResponse & { statusCode: number; error?: string } = {
+  const body: ErrorResponse & {
+    statusCode: number;
+    error?: string;
+    correlationId?: string;
+    errors?: ValidationIssue[];
+  } = {
     code: errorCode,
     message: localizedMessage,
     message_en: englishMessage,
@@ -232,6 +280,13 @@ export const errorHandler = (
     requestId,
     details,
   };
+
+  if (correlationId !== undefined) {
+    body.correlationId = correlationId;
+  }
+  if (validationErrors) {
+    body.errors = validationErrors;
+  }
 
   if (
     details &&

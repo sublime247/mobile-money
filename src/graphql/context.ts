@@ -16,6 +16,8 @@ const pubsub = getRedisPubSub();
 export interface GraphQLAuth {
   authenticated: boolean;
   subject: string | null;
+  /** JWT role claim, when the connection authenticated via a per-user token (WS). Absent for shared-API-key HTTP contexts. */
+  role?: string;
 }
 
 export interface GraphQLContext {
