@@ -22,6 +22,15 @@ export {
   stellarWalletSubentriesTotal,
   stellarWalletXlmBalance,
 } from "./stellarCollector";
+export {
+  startRuntimeHealthMonitor,
+  stopRuntimeHealthMonitor,
+  requestHeapSnapshot,
+  sampleHeapUsedRatio,
+  nodejsEventloopLagSeconds,
+  processHeapUsedRatio,
+  UnauthorizedHeapSnapshotError,
+} from "./runtimeHealth";
 
 // Pool saturation aliases are defined in src/utils/metrics.ts to keep
 // pool event emission cycle-free; re-exported above for compatibility.
