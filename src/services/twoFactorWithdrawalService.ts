@@ -5,6 +5,8 @@ import {
   verifyTOTPToken,
   generateBackupCodes,
   hashBackupCodes,
+  verifyRecoveryCodeHash,
+  consumeRecoveryCode,
 } from "../auth/2fa";
 import { pool } from "../config/database";
 import { twoFactorRateLimiter } from "./twoFactorRateLimiter";
@@ -292,7 +294,12 @@ export class TwoFactorWithdrawalService {
 
         // Check each backup code
         for (const backupCode of backupCodes) {
-          const isValid = await bcrypt.compare(code, backupCode.code_hash);
+          const isValid =
+            typeof backupCode.code_hash === "string" &&
+            backupCode.code_hash.startsWith("$argon2id$") &&
+            typeof verifyRecoveryCodeHash === "function"
+              ? await verifyRecoveryCodeHash(code, backupCode.code_hash)
+              : await bcrypt.compare(code, backupCode.code_hash);
           if (isValid) {
             // Atomic conditional update — guards against double-spend under
             // concurrent requests that may have read the same unused code.
@@ -310,6 +317,17 @@ export class TwoFactorWithdrawalService {
             }
 
             return { success: true, codeId: backupCode.id };
+          }
+        }
+
+        // Fall back to Argon2id-hashed two_factor_recovery_codes table (#2615)
+        if (
+          backupCodes.length === 0 &&
+          typeof consumeRecoveryCode === "function"
+        ) {
+          const recovery = await consumeRecoveryCode(userId, code);
+          if (recovery.valid) {
+            return { success: true, codeId: recovery.codeId };
           }
         }
 

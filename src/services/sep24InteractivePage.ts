@@ -254,12 +254,39 @@ export interface Sep24InteractivePageOptions {
   qrSectionHtml?: string;
   /** Any additional pre-rendered sections to inject. */
   extraSectionsHtml?: string;
+  /**
+   * Per-request CSP nonce injected into inline `<script>` and `<style>` tags
+   * so interactive pages execute cleanly under strict nonce-based CSP (#2616).
+   */
+  nonce?: string;
+}
+
+const VALID_NONCE_CHARS = /^[A-Za-z0-9+/=_-]+$/;
+
+/**
+ * Injects a `nonce` attribute onto inline `<script>` and `<style>` elements
+ * that do not already declare one. Returns `html` unchanged when `nonce` is
+ * empty or omitted.
+ */
+export function injectCspNonce(html: string, nonce?: string): string {
+  if (!nonce || !nonce.trim()) {
+    return html;
+  }
+
+  const trimmed = nonce.trim();
+  const safeNonce = VALID_NONCE_CHARS.test(trimmed)
+    ? trimmed
+    : escapeHtml(trimmed);
+
+  return html
+    .replace(/<script(?![^>]*\bnonce=)([^>]*)>/gi, `<script nonce="${safeNonce}"$1>`)
+    .replace(/<style(?![^>]*\bnonce=)([^>]*)>/gi, `<style nonce="${safeNonce}"$1>`);
 }
 
 /**
  * Render the SEP-24 interactive page, optionally injecting extra sections
- * (for example a provider QR card). Falls back to the exact
- * {@link SEP24_INTERACTIVE_HTML} when nothing is injected so existing
+ * (for example a provider QR card) and a per-request CSP nonce. Falls back to
+ * the exact {@link SEP24_INTERACTIVE_HTML} when nothing is injected so existing
  * consumers are unaffected.
  */
 export function renderSep24InteractivePage(
@@ -269,8 +296,11 @@ export function renderSep24InteractivePage(
     .filter(Boolean)
     .join("\n");
 
-  if (!injection) return SEP24_INTERACTIVE_HTML;
-  return SEP24_INTERACTIVE_HTML.replace("</body>", `${injection}\n</body>`);
+  const withSections = injection
+    ? SEP24_INTERACTIVE_HTML.replace("</body>", `${injection}\n</body>`)
+    : SEP24_INTERACTIVE_HTML;
+
+  return injectCspNonce(withSections, options.nonce);
 }
 
 // ============================================================================
@@ -286,6 +316,8 @@ export interface Sep24ExpiredSessionPageOptions {
    * user to it).
    */
   renewUrl: string;
+  /** Optional per-request CSP nonce injected into `<style>` / `<script>` tags. */
+  nonce?: string;
 }
 
 function escapeHtml(value: string): string {
@@ -310,7 +342,7 @@ export function renderSep24ExpiredSessionPage(
   const transactionId = escapeHtml(options.transactionId);
   const renewUrl = escapeHtml(options.renewUrl);
 
-  return `<!DOCTYPE html>
+  const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="UTF-8">
@@ -340,4 +372,6 @@ export function renderSep24ExpiredSessionPage(
     </div>
 </body>
 </html>`;
+
+  return injectCspNonce(html, options.nonce);
 }

@@ -8,6 +8,14 @@ import Transport from "winston-transport";
 import DailyRotateFile from "winston-daily-rotate-file";
 import { getCountries, getCountryCallingCode } from "libphonenumber-js";
 import { REDACT_KEYS } from "./redact";
+import {
+  createPinoRedactionConfig,
+  createRedactingSerializer,
+  isExplicitlyHashedValue,
+  isHashedIdentifierKey,
+  REDACTION_MAX_DEPTH,
+  redactLogPayload,
+} from "../services/structuredLogger";
 import { AsyncLocalStorage } from "async_hooks";
 import {
   momoProviderRequestDurationSeconds,
@@ -204,7 +212,15 @@ const callingCodes = new Set<string>(
 const INTERNATIONAL_PHONE =
   /(?<![\w+])\+[1-9](?:[ .()-]?\d){7,14}(?![ .()-]?\d)/g;
 
+const PRESERVED_HASH_PATTERNS = [
+  // JSON key/value pairs whose key explicitly denotes a hashed identifier
+  /((?:\\?["'])(?:(?:msisdn|phone(?:[_-]?number)?|mobile|national[_-]?id|identity|id[_-]?number)[_-]?hash|hashed[_-]?(?:msisdn|phone|mobile|national[_-]?id|id))(?:\\?["'])\s*:\s*(?:\\?["']))([^"\\]+)((?:\\?["']))/gi,
+  // Explicitly prefixed hash digests (e.g. sha256:<hex>, hmac:<hex>, hash:<hex>)
+  /\b(?:sha256|sha384|sha512|hmac|hash|hashed|blake2b|pbkdf2):[A-Za-z0-9+/=._$-]{8,}/gi,
+];
+
 function maskLoggedPhone(value: string): string {
+  if (isExplicitlyHashedValue(value)) return value;
   if (/^\+[1-9]\d{0,2}\*{5}\d{3}$/.test(value)) return value;
   const digits = value.replace(/[ .()-]/g, "");
   if (!/^\+?[1-9]\d{7,14}$/.test(digits)) return SCRUB_CENSOR;
@@ -216,19 +232,43 @@ function maskLoggedPhone(value: string): string {
 }
 
 export function scrubLogOutput(chunk: string): string {
-  let result = chunk
+  const preservedHashes: string[] = [];
+  const holdHash = (val: string): string => {
+    const token = `__PRESERVED_HASH_${preservedHashes.length}__`;
+    preservedHashes.push(val);
+    return token;
+  };
+
+  let protectedChunk = chunk.replace(
+    PRESERVED_HASH_PATTERNS[0],
+    (_match, prefix: string, hashValue: string, suffix: string) =>
+      `${prefix}${holdHash(hashValue)}${suffix}`,
+  );
+  protectedChunk = protectedChunk.replace(
+    PRESERVED_HASH_PATTERNS[1],
+    (match) => holdHash(match),
+  );
+
+  let result = protectedChunk
     .replace(
       FINANCIAL_FIELD,
       (
-        _match,
+        match,
         prefix: string,
         key: string,
         quote: string | undefined,
         quoted: string | undefined,
         unquoted: string | undefined,
       ) => {
+        const rawVal = quoted ?? unquoted ?? "";
+        if (
+          isHashedIdentifierKey(key) ||
+          /^__PRESERVED_HASH_\d+__$/.test(rawVal)
+        ) {
+          return match;
+        }
         const value = PHONE_FIELDS.test(key)
-          ? maskLoggedPhone(quoted ?? unquoted ?? "")
+          ? maskLoggedPhone(rawVal)
           : SCRUB_CENSOR;
         const delimiter = quote ?? (/^["']/.test(prefix) ? prefix[0] : "");
         return prefix + delimiter + value + delimiter;
@@ -248,6 +288,10 @@ export function scrubLogOutput(chunk: string): string {
   for (const { pattern, replacement } of PII_SCRUB_REGEX_FILTERS) {
     pattern.lastIndex = 0;
     result = result.replace(pattern, replacement);
+  }
+
+  for (let i = 0; i < preservedHashes.length; i++) {
+    result = result.replace(`__PRESERVED_HASH_${i}__`, preservedHashes[i]);
   }
   return result;
 }
@@ -284,6 +328,8 @@ export function logSanitizerMiddleware(req: any, res: any, next: any): void {
 function safeStringify(value: unknown): string {
   const seen = new WeakSet<object>();
   return JSON.stringify(value, (key, item: unknown) => {
+    if (isHashedIdentifierKey(key)) return item;
+    if (typeof item === "string" && isExplicitlyHashedValue(item)) return item;
     if (ID_FIELDS.test(key)) return SCRUB_CENSOR;
     if (PHONE_FIELDS.test(key)) {
       return typeof item === "string" || typeof item === "number"
@@ -413,9 +459,68 @@ function enrichInfo(): winston.Logform.Format {
   })();
 }
 
+export function redactionFormat(
+  maxDepth: number = REDACTION_MAX_DEPTH,
+): winston.Logform.Format {
+  return winston.format((info) => {
+    const level = String(info.level ?? "info").toLowerCase();
+    for (const [key, value] of Object.entries(info)) {
+      if (
+        key === "level" ||
+        key === "message" ||
+        key === "timestamp" ||
+        key === "service" ||
+        key === "instance_id" ||
+        key === "trace_id" ||
+        key === "correlation_id"
+      ) {
+        continue;
+      }
+      const redactedWrapper = redactLogPayload(
+        { [key]: value },
+        { level, maxDepth, maskPii: true },
+      ) as Record<string, unknown>;
+      info[key] = redactedWrapper[key];
+    }
+    return info;
+  })();
+}
+
+/** Default Pino redaction configuration aligned with Winston logger defaults. */
+export const DEFAULT_PINO_REDACTION_CONFIG = createPinoRedactionConfig({
+  maxDepth: REDACTION_MAX_DEPTH,
+  maskPii: true,
+});
+
+/** Shared redacting serializer for ad-hoc Pino/Winston log serialization. */
+export const defaultRedactingSerializer = createRedactingSerializer({
+  maxDepth: REDACTION_MAX_DEPTH,
+  maskPii: true,
+});
+
+/**
+ * Returns default logger configuration for both Winston and Pino instances so
+ * all loggers consistently enforce depth-5 secret redaction, PII masking, and
+ * circular-reference protection.
+ */
+export function createLoggerDefaults(maxDepth: number = REDACTION_MAX_DEPTH) {
+  return {
+    level: ACTIVE_LOG_LEVEL,
+    levels: LOG_LEVELS,
+    maxRedactionDepth: maxDepth,
+    winstonFormat: winston.format.combine(
+      enrichInfo(),
+      redactionFormat(maxDepth),
+      winston.format.timestamp(),
+    ),
+    pino: createPinoRedactionConfig({ maxDepth, maskPii: true }),
+  };
+}
+
 /** JSON output: { time, level, service, instance_id, trace_id?, ...meta, msg? } */
 export const jsonFormat = winston.format.combine(
   enrichInfo(),
+  redactionFormat(REDACTION_MAX_DEPTH),
   winston.format.timestamp(),
   winston.format.printf((info) => {
     const { level, message, timestamp, ...meta } = info as unknown as Record<
@@ -449,6 +554,7 @@ export const jsonFormat = winston.format.combine(
 /** Human-readable coloured output for local development (stdout only). */
 export const prettyFormat = winston.format.combine(
   enrichInfo(),
+  redactionFormat(REDACTION_MAX_DEPTH),
   winston.format.timestamp(),
   winston.format.colorize(),
   winston.format.printf((info) => {

@@ -24,7 +24,12 @@ import {
 import { smsService } from "../services/sms";
 import { translate } from "../utils/i18n";
 import { getLockoutStatus, recordFailedAttempt } from "../auth/lockout";
-import { verifyTOTPToken, verifyBackupCode, is2FAEnabled } from "../auth/2fa";
+import {
+  verifyTOTPToken,
+  verifyBackupCode,
+  consumeRecoveryCode,
+  is2FAEnabled,
+} from "../auth/2fa";
 import { evaluateAdminLoginAnomaly } from "../services/loginAnomaly";
 import {
   twoFactorRateLimiter,
@@ -246,19 +251,29 @@ authRoutes.post(
           verified2fa = verifyTOTPToken(user.two_factor_secret, twoFactorToken);
         }
 
-        if (!verified2fa && backupCode && user.backup_codes) {
-          const backupCodes = user.backup_codes.map((item, index) =>
-            typeof item === "string"
-              ? {
-                  id: String(index),
-                  code_hash: item,
-                  used: false,
-                  created_at: new Date(),
-                }
-              : item,
-          );
-          const verification = await verifyBackupCode(backupCode, backupCodes);
-          verified2fa = verification.valid;
+        if (!verified2fa && backupCode) {
+          if (user.backup_codes) {
+            const backupCodes = user.backup_codes.map((item, index) =>
+              typeof item === "string"
+                ? {
+                    id: String(index),
+                    code_hash: item,
+                    used: false,
+                    created_at: new Date(),
+                  }
+                : item,
+            );
+            const verification = await verifyBackupCode(
+              backupCode,
+              backupCodes,
+            );
+            verified2fa = verification.valid;
+          }
+
+          if (!verified2fa && typeof consumeRecoveryCode === "function") {
+            const recovery = await consumeRecoveryCode(user.id, backupCode);
+            verified2fa = recovery.valid;
+          }
         }
 
         if (!verified2fa) {
