@@ -55,6 +55,26 @@ export function apiResponseInterceptor(response: {
   }
 }
 
+/**
+ * Generate a UUID v4. Prefers the platform's `crypto.randomUUID()` (Node 19+,
+ * modern browsers); falls back to a `Math.random()`-based generator in older
+ * runtimes. An idempotency key only needs to be unique per request, not
+ * cryptographically unguessable, so the fallback is an acceptable tradeoff
+ * for broader runtime support.
+ */
+function generateIdempotencyKey(): string {
+  const cryptoObj: { randomUUID?: () => string } | undefined =
+    typeof crypto !== "undefined" ? (crypto as unknown as { randomUUID?: () => string }) : undefined;
+  if (cryptoObj?.randomUUID) {
+    return cryptoObj.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
+}
+
 export class StellarBridgeClient {
   private readonly baseUrl: string;
   private jwtToken?: string;
@@ -97,6 +117,20 @@ export class StellarBridgeClient {
       headers["Authorization"] = `Bearer ${this.jwtToken}`;
     }
     return headers;
+  }
+
+  /**
+   * Auth headers plus an `Idempotency-Key` for a mutating request: the
+   * caller-supplied key if one was given, otherwise a freshly generated
+   * UUID v4. Call this once per logical request (not per retry attempt) —
+   * the transport reuses the same `headers` object across its own retries,
+   * so the key stays stable for every attempt of that one request.
+   */
+  private getIdempotentHeaders(idempotencyKey?: string): Record<string, string> {
+    return {
+      ...this.getAuthHeaders(),
+      "Idempotency-Key": idempotencyKey || generateIdempotencyKey(),
+    };
   }
 
   /**
@@ -235,7 +269,7 @@ export class StellarBridgeClient {
     const response = await this.transport.request<{ url: string; id: string; status?: string }>({
       method: "POST",
       url: `${this.baseUrl}/sep24/transactions/deposit/interactive`,
-      headers: this.getAuthHeaders(),
+      headers: this.getIdempotentHeaders(params.idempotencyKey),
       body: {
         asset_code: params.assetCode,
         account: params.account,
@@ -296,7 +330,7 @@ export class StellarBridgeClient {
     const response = await this.transport.request<{ url: string; id: string; status?: string }>({
       method: "POST",
       url: `${this.baseUrl}/sep24/transactions/withdraw/interactive`,
-      headers: this.getAuthHeaders(),
+      headers: this.getIdempotentHeaders(params.idempotencyKey),
       body: {
         asset_code: params.assetCode,
         account: params.account,

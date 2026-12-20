@@ -6,9 +6,10 @@ import asyncio
 from typing import Any, Dict, Optional, Union
 
 from .exceptions import (
+    ApiError,
     AuthenticationError,
-    BridgeError,
     NotFoundError,
+    RateLimitError,
     ValidationError,
 )
 from .models import (
@@ -22,6 +23,35 @@ from .models import (
     QuoteResponse,
     TransactionStatusResponse,
 )
+
+# HTTP methods this client treats as safe to retry automatically. POST is
+# intentionally excluded (deposit/withdraw/customer-creation calls are not
+# idempotent at the API layer here), so only GET/PUT/DELETE are retried.
+_IDEMPOTENT_METHODS = frozenset({"GET", "PUT", "DELETE"})
+_RETRYABLE_STATUS_CODES = frozenset({429, 503})
+_MAX_RETRY_ATTEMPTS = 3
+_BASE_RETRY_DELAY_SECONDS = 0.5
+_MAX_RETRY_DELAY_SECONDS = 8.0
+_REQUEST_ID_HEADER = "X-Request-Id"
+
+
+def _backoff_delay(attempt: int) -> float:
+    """Bounded exponential backoff: 0.5s, 1s, 2s, ... capped at 8s."""
+    return min(_BASE_RETRY_DELAY_SECONDS * (2 ** (attempt - 1)), _MAX_RETRY_DELAY_SECONDS)
+
+
+def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+    """Parse a `Retry-After` header value (seconds, as an int/float string).
+    HTTP also allows an HTTP-date form; that's not handled here since this
+    API only ever sends the delay-seconds form — an unparseable value falls
+    back to the exponential schedule rather than raising.
+    """
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return None
 
 
 class AsyncStellarBridgeClient:
@@ -43,12 +73,19 @@ class AsyncStellarBridgeClient:
         self.timeout = timeout
         self.headers = headers or {}
         self._custom_transport = None
+        self._client: Optional[Any] = None
 
     async def __aenter__(self) -> "AsyncStellarBridgeClient":
+        if not self._custom_transport:
+            import httpx
+
+            self._client = httpx.AsyncClient(timeout=self.timeout)
         return self
 
     async def __aexit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
-        pass
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
 
     def set_jwt_token(self, token: str) -> None:
         self.jwt_token = token
@@ -66,6 +103,55 @@ class AsyncStellarBridgeClient:
             req_headers["Authorization"] = f"Bearer {self.jwt_token}"
         return req_headers
 
+    def _raise_for_response(self, resp: Any) -> None:
+        """Raise the typed exception matching a non-2xx response."""
+        request_id = resp.headers.get(_REQUEST_ID_HEADER)
+        if resp.status_code == 400:
+            raise ValidationError(resp.text)
+        elif resp.status_code == 401:
+            raise AuthenticationError(resp.text)
+        elif resp.status_code == 404:
+            raise NotFoundError(resp.text)
+        elif resp.status_code == 429:
+            retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+            raise RateLimitError(resp.text, request_id=request_id, retry_after=retry_after)
+        elif resp.status_code >= 400:
+            raise ApiError(resp.text, status_code=resp.status_code, request_id=request_id)
+
+    async def _send_with_retry(self, client: Any, method: str, url: str, **kwargs: Any) -> Any:
+        """Issue one HTTP call, retrying transient failures with bounded
+        exponential backoff (honoring `Retry-After` when present) for
+        idempotent methods only. Non-idempotent methods (POST) are sent once.
+        """
+        import httpx
+
+        attempts = _MAX_RETRY_ATTEMPTS if method in _IDEMPOTENT_METHODS else 1
+        last_exc: Optional[BaseException] = None
+
+        for attempt in range(1, attempts + 1):
+            try:
+                resp = await client.request(method=method, url=url, **kwargs)
+            except (httpx.TransportError, httpx.TimeoutException) as exc:
+                last_exc = exc
+                if attempt >= attempts:
+                    raise
+                await asyncio.sleep(_backoff_delay(attempt))
+                continue
+
+            if resp.status_code in _RETRYABLE_STATUS_CODES and attempt < attempts:
+                retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+                delay = retry_after if retry_after is not None else _backoff_delay(attempt)
+                await asyncio.sleep(delay)
+                continue
+
+            return resp
+
+        # Unreachable in practice: the loop always returns or raises before
+        # exhausting attempts without one of the above. Kept for type safety.
+        if last_exc is not None:
+            raise last_exc
+        raise ApiError("Request failed after retries with no response")
+
     async def _request(
         self,
         method: str,
@@ -79,25 +165,24 @@ class AsyncStellarBridgeClient:
             return self._custom_transport(method, path, params, data)
 
         try:
-            import httpx
+            import httpx  # noqa: F401  (import guards the ImportError fallback below)
+
+            url = f"{self.base_url}{path}"
+            request_kwargs: Dict[str, Any] = {
+                "params": params,
+                "json": data,
+                "headers": self._get_headers(),
+            }
+
+            if self._client is not None:
+                # Inside `async with client:` — reuse the persistent session.
+                resp = await self._send_with_retry(self._client, method, url, **request_kwargs)
+                self._raise_for_response(resp)
+                return resp.json()
 
             async with httpx.AsyncClient(timeout=self.timeout) as client:
-                url = f"{self.base_url}{path}"
-                resp = await client.request(
-                    method=method,
-                    url=url,
-                    params=params,
-                    json=data,
-                    headers=self._get_headers(),
-                )
-                if resp.status_code == 400:
-                    raise ValidationError(resp.text)
-                elif resp.status_code == 401:
-                    raise AuthenticationError(resp.text)
-                elif resp.status_code == 404:
-                    raise NotFoundError(resp.text)
-                elif resp.status_code >= 400:
-                    raise BridgeError(resp.text, status_code=resp.status_code)
+                resp = await self._send_with_retry(client, method, url, **request_kwargs)
+                self._raise_for_response(resp)
                 return resp.json()
         except ImportError:
             # Fallback for environments where httpx is not yet installed

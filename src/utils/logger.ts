@@ -26,6 +26,8 @@ export const requestContext = new AsyncLocalStorage<{
   trace_id: string;
   /** X-Correlation-ID propagated across services for a single logical request (#1996). */
   correlation_id?: string;
+  /** X-Request-ID for this single HTTP hop, set by middleware/requestId.ts (#2684). */
+  request_id?: string;
 }>();
 
 /**
@@ -452,6 +454,9 @@ function enrichInfo(): winston.Logform.Format {
     }
     if (store?.correlation_id) {
       info.correlation_id = store.correlation_id;
+    }
+    if (store?.request_id) {
+      info.request_id = store.request_id;
     }
     info.service = SERVICE_NAME;
     info.instance_id = INSTANCE_ID;
