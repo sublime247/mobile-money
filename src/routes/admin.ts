@@ -63,6 +63,10 @@ import { sarReportService } from "../services/sarReportService";
 
 import adminControllerRouter from "../controllers/adminController";
 import { csrfProtection, issueCsrfToken } from "../middleware/csrfProtection";
+import {
+  CasbinPolicyValidationError,
+  reloadCasbinPolicies,
+} from "../middleware/rbac";
 
 const router = Router();
 
@@ -3690,6 +3694,84 @@ router.get(
 );
 
 import { reconcilePendingTransactions } from "../services/providers/mtnMomo";
+
+/**
+ * POST /api/admin/rbac/reload
+ * Validate and hot-reload Casbin RBAC policies without restarting the server.
+ * Audited in `audit_logs`.
+ */
+router.post(
+  "/rbac/reload",
+  requireAdmin,
+  logAdminAction("RELOAD_RBAC_POLICY"),
+  async (req: Request, res: Response) => {
+    const adminId =
+      (req as AuthRequest).user?.id ||
+      req.jwtUser?.userId ||
+      "unknown_admin";
+    const ipAddress = req.ip ?? null;
+    const userAgent = req.get("user-agent") ?? null;
+
+    try {
+      const result = await reloadCasbinPolicies();
+
+      await auditService.logAdminAction({
+        adminId,
+        action: "RELOAD_RBAC_POLICY",
+        resource: "rbac_policy",
+        resourceId: null,
+        diff: {
+          status: "reloaded",
+          policyPath: result.policyPath,
+          rulesCount: result.rulesCount,
+          warnings: result.warnings,
+          reloadedAt: result.reloadedAt,
+        },
+        ipAddress,
+        userAgent,
+      });
+
+      return res.status(200).json({
+        message: "RBAC policies reloaded successfully",
+        ...result,
+      });
+    } catch (error) {
+      if (error instanceof CasbinPolicyValidationError) {
+        await auditService
+          .logAdminAction({
+            adminId,
+            action: "RELOAD_RBAC_POLICY",
+            resource: "rbac_policy",
+            resourceId: null,
+            diff: {
+              status: "rejected",
+              errors: error.validation.errors,
+            },
+            ipAddress,
+            userAgent,
+          })
+          .catch((auditErr) => {
+            logger.error(
+              { err: auditErr },
+              "Failed to audit rejected RBAC policy reload",
+            );
+          });
+
+        return res.status(400).json({
+          error: "Invalid RBAC policy",
+          message: error.message,
+          validationErrors: error.validation.errors,
+        });
+      }
+
+      logger.error({ err: error }, "Error reloading Casbin RBAC policies");
+      throw createError(
+        ERROR_CODES.INTERNAL_ERROR,
+        "Failed to reload RBAC policies",
+      );
+    }
+  },
+);
 
 // POST /api/admin/transactions/reconcile
 router.post(

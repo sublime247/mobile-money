@@ -3,6 +3,13 @@ import { Request, Response, NextFunction } from "express";
 import { pool } from "../config/database";
 import { newEnforcer, Enforcer } from "casbin";
 import path from "path";
+import fs from "fs";
+import {
+  assertValidCasbinPolicyFile,
+  CasbinPolicyValidationError,
+} from "../config/casbinPolicyValidator";
+
+export { CasbinPolicyValidationError };
 
 export interface RBACRequest extends Request {
   user?: {
@@ -12,29 +19,83 @@ export interface RBACRequest extends Request {
   };
 }
 
-import fs from "fs";
+export interface CasbinInitOptions {
+  modelPath?: string;
+  policyPath?: string;
+  watch?: boolean;
+}
 
-let enforcer: Enforcer;
+export interface PolicyReloadResult {
+  reloaded: boolean;
+  policyPath: string;
+  rulesCount: number;
+  warnings: string[];
+  reloadedAt: string;
+}
+
+const DEFAULT_MODEL_PATH = path.resolve(
+  __dirname,
+  "../config/casbin_model.conf",
+);
+const DEFAULT_POLICY_PATH = path.resolve(
+  __dirname,
+  "../config/casbin_policy.csv",
+);
+
+let enforcer: Enforcer | null = null;
+let activeModelPath = DEFAULT_MODEL_PATH;
+let activePolicyPath = DEFAULT_POLICY_PATH;
 let isWatching = false;
 let watcher: fs.FSWatcher | null = null;
+let isReloading = false;
 
 /**
- * Initialize Casbin Enforcer
+ * Initialize Casbin Enforcer after validating `casbin_policy.csv`.
  */
-export async function initCasbin(): Promise<Enforcer> {
-  if (!enforcer) {
-    const modelPath = path.resolve(__dirname, "../config/casbin_model.conf");
-    const policyPath = path.resolve(__dirname, "../config/casbin_policy.csv");
-    enforcer = await newEnforcer(modelPath, policyPath);
+export async function initCasbin(
+  options: CasbinInitOptions = {},
+): Promise<Enforcer> {
+  const modelPath = options.modelPath ?? activeModelPath ?? DEFAULT_MODEL_PATH;
+  const policyPath =
+    options.policyPath ?? activePolicyPath ?? DEFAULT_POLICY_PATH;
 
-    // Implement hot-loading
-    if (!isWatching) {
-      watcher = fs.watch(policyPath, async (eventType) => {
-        if (eventType === "change") {
+  const shouldReinit =
+    !enforcer ||
+    (options.modelPath !== undefined &&
+      options.modelPath !== activeModelPath) ||
+    (options.policyPath !== undefined &&
+      options.policyPath !== activePolicyPath);
+
+  if (shouldReinit) {
+    assertValidCasbinPolicyFile(policyPath);
+    const candidate = await newEnforcer(modelPath, policyPath);
+
+    activeModelPath = modelPath;
+    activePolicyPath = policyPath;
+    enforcer = candidate;
+
+    // Close previous watcher if switching policy path
+    if (watcher) {
+      closeCasbinWatcher();
+    }
+
+    // Implement safe validated hot-reloading
+    if (options.watch !== false && !isWatching) {
+      watcher = fs.watch(activePolicyPath, async (eventType) => {
+        if (eventType === "change" && !isReloading) {
           if (process.env.NODE_ENV !== "test") {
-            console.log("Casbin policy file changed, reloading policies...");
+            logger.info(
+              "Casbin policy file changed, validating and reloading...",
+            );
           }
-          await enforcer.loadPolicy();
+          try {
+            await reloadCasbinPolicies(activePolicyPath);
+          } catch (error) {
+            logger.error(
+              "Casbin hot-reload rejected invalid policy; keeping previous policy active:",
+              error,
+            );
+          }
         }
       });
       isWatching = true;
@@ -55,11 +116,43 @@ export function closeCasbinWatcher() {
 }
 
 /**
- * Endpoint to artificially reload policies at runtime without restarting the server
+ * Safely validate and atomically reload Casbin policies at runtime without
+ * restarting the server. If validation or loading fails, the existing active
+ * enforcer remains untouched.
  */
-export async function reloadCasbinPolicies() {
-  if (enforcer) {
-    await enforcer.loadPolicy();
+export async function reloadCasbinPolicies(
+  policyPath?: string,
+): Promise<PolicyReloadResult> {
+  const targetPolicyPath =
+    policyPath ?? activePolicyPath ?? DEFAULT_POLICY_PATH;
+  const targetModelPath = activeModelPath ?? DEFAULT_MODEL_PATH;
+
+  if (isReloading) {
+    throw new Error("Casbin policy reload already in progress");
+  }
+
+  isReloading = true;
+  try {
+    // 1. Validate CSV syntax, role references, and allow/deny conflicts first.
+    const validation = assertValidCasbinPolicyFile(targetPolicyPath);
+
+    // 2. Build a candidate enforcer off to the side so any Casbin parse error
+    //    cannot corrupt or wipe the currently active enforcer.
+    const candidate = await newEnforcer(targetModelPath, targetPolicyPath);
+
+    // 3. Atomically swap the active enforcer once validated and loaded.
+    activePolicyPath = targetPolicyPath;
+    enforcer = candidate;
+
+    return {
+      reloaded: true,
+      policyPath: targetPolicyPath,
+      rulesCount: validation.stats.policyRules + validation.stats.groupingRules,
+      warnings: validation.warnings,
+      reloadedAt: new Date().toISOString(),
+    };
+  } finally {
+    isReloading = false;
   }
 }
 
