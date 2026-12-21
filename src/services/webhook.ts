@@ -1,4 +1,6 @@
 import { createHmac } from "crypto";
+import http from "http";
+import https from "https";
 import {
   webhookPayloadSchema,
   flatWebhookPayloadSchema,
@@ -8,7 +10,12 @@ import { promisify } from "util";
 import { Transaction, WebhookDeliveryUpdate } from "../models/transaction";
 import { enqueueWebhookRetry } from "../queue/webhookRetryQueue";
 import { signWebhookPayload } from "../crypto/webhookSigning";
-import { validateWebhookUrl } from "../security/ssrf";
+import { SsrfBlockedError, validateWebhookUrl } from "../security/ssrf";
+import {
+  createSsrfSafeHttpAgent,
+  createSsrfSafeHttpsAgent,
+  type DnsLookupAllFn,
+} from "../utils/networkSecurity";
 import { createWebhookSignature } from "../utils/webhookSigner";
 
 const gzipAsync = promisify(gzip);
@@ -104,6 +111,112 @@ interface WebhookServiceOptions {
    * (`X-Webhook-Signature: ed25519=<hex>`) instead of HMAC-SHA256.
    */
   ed25519SigningKey?: string;
+  /** Optional DNS lookup override used by the SSRF-safe HTTP/HTTPS agents. */
+  dnsLookupAll?: DnsLookupAllFn;
+  /** Optional pre-configured SSRF-safe HTTP agent for outbound deliveries. */
+  httpAgent?: http.Agent;
+  /** Optional pre-configured SSRF-safe HTTPS agent for outbound deliveries. */
+  httpsAgent?: https.Agent;
+}
+
+export interface SafeWebhookAgents {
+  httpAgent: http.Agent;
+  httpsAgent: https.Agent;
+}
+
+/**
+ * Create HTTP and HTTPS agents wired with a DNS-checked lookup hook so every
+ * outbound webhook connection pins and validates all A/AAAA records at
+ * connect time, eliminating TOCTOU DNS-rebinding windows.
+ */
+export function createSafeWebhookAgents(
+  lookupAll?: DnsLookupAllFn,
+): SafeWebhookAgents {
+  return {
+    httpAgent: createSsrfSafeHttpAgent({ lookupAll }),
+    httpsAgent: createSsrfSafeHttpsAgent({ lookupAll }),
+  };
+}
+
+/**
+ * Execute an outbound HTTP/HTTPS request using the SSRF-safe agents with
+ * automatic redirects disabled (any 3xx response throws immediately).
+ */
+export async function requestWithSafeWebhookAgents(
+  url: string,
+  init: RequestInit,
+  agents: SafeWebhookAgents,
+): Promise<Response> {
+  const parsed = new URL(url);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new SsrfBlockedError(
+      `url scheme "${parsed.protocol}" is not allowed; use http or https`,
+      url,
+    );
+  }
+
+  const isHttps = parsed.protocol === "https:";
+  const transport = isHttps ? https : http;
+  const agent = isHttps ? agents.httpsAgent : agents.httpAgent;
+
+  const headers: Record<string, string> = {};
+  if (init.headers && typeof init.headers === "object") {
+    for (const [key, value] of Object.entries(
+      init.headers as Record<string, string>,
+    )) {
+      if (value !== undefined) {
+        headers[key] = String(value);
+      }
+    }
+  }
+
+  return new Promise<Response>((resolve, reject) => {
+    const req = transport.request(
+      parsed,
+      {
+        method: init.method ?? "POST",
+        headers,
+        agent,
+        signal: init.signal ?? undefined,
+      },
+      (res) => {
+        const status = res.statusCode ?? 0;
+        if (status >= 300 && status < 400) {
+          res.resume();
+          reject(
+            new SsrfBlockedError(
+              `Redirect responses are blocked for outbound webhooks (HTTP ${status})`,
+              url,
+            ),
+          );
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer | string) => {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        });
+        res.on("end", () => {
+          const bodyText = Buffer.concat(chunks).toString("utf-8");
+          resolve({
+            ok: status >= 200 && status < 300,
+            status,
+            statusText: res.statusMessage ?? "",
+            url,
+            redirected: false,
+            text: async () => bodyText,
+            json: async () => JSON.parse(bodyText),
+          } as Response);
+        });
+      },
+    );
+
+    req.on("error", reject);
+
+    if (init.body !== undefined && init.body !== null) {
+      req.write(Buffer.isBuffer(init.body) ? init.body : String(init.body));
+    }
+    req.end();
+  });
 }
 
 interface WebhookTransactionModel {
@@ -180,11 +293,31 @@ export class WebhookService {
   private readonly sleepImpl: (ms: number) => Promise<void>;
   private readonly now: () => Date;
   private readonly logger: WebhookLogger;
+  private readonly safeAgents: SafeWebhookAgents;
   /** Whether to Gzip-compress outgoing webhook payloads */
   readonly compress: boolean;
 
   constructor(options: WebhookServiceOptions = {}) {
-    this.fetchImpl = options.fetchImpl ?? fetch;
+    const defaultAgents =
+      options.httpAgent && options.httpsAgent
+        ? { httpAgent: options.httpAgent, httpsAgent: options.httpsAgent }
+        : createSafeWebhookAgents(options.dnsLookupAll);
+    this.safeAgents = {
+      httpAgent: options.httpAgent ?? defaultAgents.httpAgent,
+      httpsAgent: options.httpsAgent ?? defaultAgents.httpsAgent,
+    };
+    this.fetchImpl =
+      options.fetchImpl ??
+      ((url: string | URL | Request, init?: RequestInit) =>
+        requestWithSafeWebhookAgents(
+          typeof url === "string"
+            ? url
+            : url instanceof URL
+              ? url.toString()
+              : url.url,
+          init ?? {},
+          this.safeAgents,
+        ));
     this.webhookUrl = options.webhookUrl ?? process.env.WEBHOOK_URL ?? "";
     this.webhookSecret =
       options.webhookSecret ?? process.env.WEBHOOK_SECRET ?? "";
@@ -204,6 +337,10 @@ export class WebhookService {
 
   getWebhookUrl(): string {
     return this.webhookUrl;
+  }
+
+  getSafeAgents(): SafeWebhookAgents {
+    return this.safeAgents;
   }
 
   /**
@@ -361,6 +498,7 @@ export class WebhookService {
             ...extraHeaders,
           },
           body: body as any,
+          redirect: "error",
         });
         lastStatusCode = response.status;
         if (!response.ok)
@@ -473,6 +611,7 @@ export class WebhookService {
             ...extraHeaders,
           },
           body: body as any,
+          redirect: "error",
         });
         lastStatusCode = response.status;
         if (!response.ok)
@@ -545,6 +684,7 @@ export class WebhookService {
           },
           body: body as any,
           signal: abortController.signal,
+          redirect: "error",
         });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         this.logger.log(
