@@ -21,7 +21,12 @@ jest.mock("../../config/database", () => ({
 
 jest.mock("../../utils/logger", () => ({
   __esModule: true,
-  default: { info: jest.fn(), error: jest.fn(), debug: jest.fn(), warn: jest.fn() },
+  default: {
+    info: jest.fn(),
+    error: jest.fn(),
+    debug: jest.fn(),
+    warn: jest.fn(),
+  },
 }));
 
 import logger from "../../utils/logger";
@@ -33,6 +38,7 @@ import {
   verifyPartitionPruning,
   verifyUpcomingPartitions,
 } from "../auditPartitionJob";
+import { hasCurrentMonthPartition } from "../partitionManager";
 
 const MIGRATION_PATH = path.resolve(
   __dirname,
@@ -46,7 +52,10 @@ function planFor(...relations: string[]) {
     {
       Plan: {
         "Node Type": relations.length > 1 ? "Append" : "Seq Scan",
-        Plans: relations.map((name) => ({ "Node Type": "Seq Scan", "Relation Name": name })),
+        Plans: relations.map((name) => ({
+          "Node Type": "Seq Scan",
+          "Relation Name": name,
+        })),
       },
     },
   ];
@@ -71,8 +80,12 @@ describe("expectedAuditLogPartitions", () => {
   });
 
   it("uses UTC month boundaries", () => {
-    expect(partitionNameFor(new Date("2026-11-30T23:59:59Z"))).toBe("audit_logs_2026_11");
-    expect(partitionNameFor(new Date("2026-12-01T00:00:00Z"))).toBe("audit_logs_2026_12");
+    expect(partitionNameFor(new Date("2026-11-30T23:59:59Z"))).toBe(
+      "audit_logs_2026_11",
+    );
+    expect(partitionNameFor(new Date("2026-12-01T00:00:00Z"))).toBe(
+      "audit_logs_2026_12",
+    );
   });
 
   it("rejects a negative window", () => {
@@ -100,8 +113,14 @@ describe("verifyUpcomingPartitions", () => {
 
     const result = await verifyUpcomingPartitions(NOW, 3);
 
-    expect(result.missing).toEqual(["audit_logs_2027_01", "audit_logs_2027_02"]);
-    expect(result.created).toEqual(["audit_logs_2027_01", "audit_logs_2027_02"]);
+    expect(result.missing).toEqual([
+      "audit_logs_2027_01",
+      "audit_logs_2027_02",
+    ]);
+    expect(result.created).toEqual([
+      "audit_logs_2027_01",
+      "audit_logs_2027_02",
+    ]);
     const createCalls = mockQuery.mock.calls.filter(([sql]) =>
       String(sql).includes("create_audit_logs_partition"),
     );
@@ -113,21 +132,58 @@ describe("verifyUpcomingPartitions", () => {
 
   it("does nothing when every partition is present", async () => {
     mockQuery.mockResolvedValueOnce({
-      rows: expectedAuditLogPartitions(NOW, 3).map((s) => ({ partition: s.name })),
+      rows: expectedAuditLogPartitions(NOW, 3).map((s) => ({
+        partition: s.name,
+      })),
     });
     const result = await verifyUpcomingPartitions(NOW, 3);
     expect(result).toMatchObject({ missing: [], created: [] });
     expect(mockQuery).toHaveBeenCalledTimes(1);
   });
+
+  it("dry-run mode lists partitions without creating them", async () => {
+    mockQuery.mockImplementation((sql: string) => {
+      if (sql.includes("FROM pg_inherits")) {
+        return Promise.resolve({
+          rows: [
+            { partition: "audit_logs_2026_11" },
+            { partition: "audit_logs_legacy" },
+          ],
+        });
+      }
+      if (sql.includes("create_audit_logs_partition")) {
+        return Promise.resolve({ rows: [{ created: true }] });
+      }
+      return Promise.reject(new Error(`unexpected query: ${sql}`));
+    });
+
+    const result = await verifyUpcomingPartitions(NOW, 3, { dryRun: true });
+
+    expect(result.missing).toEqual([
+      "audit_logs_2026_12",
+      "audit_logs_2027_01",
+      "audit_logs_2027_02",
+    ]);
+    expect(result.created).toEqual([]);
+    const createCalls = mockQuery.mock.calls.filter(([sql]) =>
+      String(sql).includes("create_audit_logs_partition"),
+    );
+    expect(createCalls).toHaveLength(0);
+  });
 });
 
 describe("partition pruning check", () => {
   it("collects relation names from a nested JSON plan", () => {
-    expect([...collectScannedRelations(planFor("a", "b"))].sort()).toEqual(["a", "b"]);
+    expect([...collectScannedRelations(planFor("a", "b"))].sort()).toEqual([
+      "a",
+      "b",
+    ]);
   });
 
   it("passes when only the month's partition is scanned", async () => {
-    mockQuery.mockResolvedValueOnce({ rows: [{ "QUERY PLAN": planFor("audit_logs_2026_11") }] });
+    mockQuery.mockResolvedValueOnce({
+      rows: [{ "QUERY PLAN": planFor("audit_logs_2026_11") }],
+    });
     const result = await verifyPartitionPruning(NOW);
     expect(result).toEqual({
       ok: true,
@@ -142,24 +198,38 @@ describe("partition pruning check", () => {
 
   it("fails when the plan scans other partitions", async () => {
     mockQuery.mockResolvedValueOnce({
-      rows: [{ "QUERY PLAN": JSON.stringify(planFor("audit_logs_2026_11", "audit_logs_legacy")) }],
+      rows: [
+        {
+          "QUERY PLAN": JSON.stringify(
+            planFor("audit_logs_2026_11", "audit_logs_legacy"),
+          ),
+        },
+      ],
     });
     const result = await verifyPartitionPruning(NOW);
     expect(result.ok).toBe(false);
-    expect(result.scannedPartitions).toEqual(["audit_logs_2026_11", "audit_logs_legacy"]);
+    expect(result.scannedPartitions).toEqual([
+      "audit_logs_2026_11",
+      "audit_logs_legacy",
+    ]);
   });
 });
 
 describe("runAuditPartitionJob", () => {
   it("creates missing partitions and warns when pruning is not effective", async () => {
     mockQuery.mockImplementation((sql: string) => {
-      if (sql.includes("FROM pg_inherits")) return Promise.resolve({ rows: [] });
+      if (sql.includes("FROM pg_inherits"))
+        return Promise.resolve({ rows: [] });
       if (sql.includes("create_audit_logs_partition")) {
         return Promise.resolve({ rows: [{ created: true }] });
       }
       if (sql.includes("EXPLAIN")) {
         return Promise.resolve({
-          rows: [{ "QUERY PLAN": planFor("audit_logs_2026_11", "audit_logs_legacy") }],
+          rows: [
+            {
+              "QUERY PLAN": planFor("audit_logs_2026_11", "audit_logs_legacy"),
+            },
+          ],
         });
       }
       return Promise.reject(new Error("unexpected"));
@@ -168,7 +238,9 @@ describe("runAuditPartitionJob", () => {
     await runAuditPartitionJob(NOW);
 
     expect(logger.info).toHaveBeenCalledWith(
-      expect.objectContaining({ created: expect.arrayContaining(["audit_logs_2027_02"]) }),
+      expect.objectContaining({
+        created: expect.arrayContaining(["audit_logs_2027_02"]),
+      }),
       expect.stringContaining("Created missing"),
     );
     expect(logger.warn).toHaveBeenCalledWith(
@@ -183,6 +255,49 @@ describe("runAuditPartitionJob", () => {
     expect(logger.error).toHaveBeenCalled();
     expect(mockQuery).toHaveBeenCalledTimes(1);
   });
+
+  it("dry-run mode skips partition pruning check", async () => {
+    mockQuery.mockImplementation((sql: string) => {
+      if (sql.includes("FROM pg_inherits"))
+        return Promise.resolve({ rows: [] });
+      if (sql.includes("create_audit_logs_partition")) {
+        return Promise.resolve({ rows: [{ created: true }] });
+      }
+      return Promise.reject(new Error("unexpected"));
+    });
+
+    await runAuditPartitionJob(NOW, { dryRun: true });
+
+    expect(logger.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        created: expect.arrayContaining(["audit_logs_2027_02"]),
+      }),
+      expect.stringContaining("Created missing"),
+    );
+    const explainCalls = mockQuery.mock.calls.filter(([sql]) =>
+      String(sql).includes("EXPLAIN"),
+    );
+    expect(explainCalls).toHaveLength(0);
+  });
+});
+
+describe("hasCurrentMonthPartition", () => {
+  it("returns true when current month partition exists", async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [{ exists: true }] });
+    const hasPartition = await hasCurrentMonthPartition();
+    expect(hasPartition).toBe(true);
+  });
+
+  it("returns false when current month partition is missing", async () => {
+    mockQuery.mockResolvedValueOnce({ rows: [{ exists: false }] });
+    const hasPartition = await hasCurrentMonthPartition();
+    expect(hasPartition).toBe(false);
+  });
+
+  it("handles query errors gracefully", async () => {
+    mockQuery.mockRejectedValueOnce(new Error("connection failed"));
+    await expect(hasCurrentMonthPartition()).resolves.toBe(false);
+  });
 });
 
 describe("partitionAuditLogs.sql", () => {
@@ -193,8 +308,12 @@ describe("partitionAuditLogs.sql", () => {
   });
 
   it("installs the partition helpers and a DEFAULT partition", () => {
-    expect(sql).toContain("CREATE OR REPLACE FUNCTION create_audit_logs_partition");
-    expect(sql).toContain("CREATE OR REPLACE FUNCTION ensure_audit_logs_partitions");
+    expect(sql).toContain(
+      "CREATE OR REPLACE FUNCTION create_audit_logs_partition",
+    );
+    expect(sql).toContain(
+      "CREATE OR REPLACE FUNCTION ensure_audit_logs_partitions",
+    );
     expect(sql).toMatch(/audit_logs_legacy PARTITION OF audit_logs DEFAULT/);
   });
 
@@ -219,7 +338,9 @@ describeDb("partitionAuditLogs.sql against PostgreSQL", () => {
     await client.connect();
     await client.query(`CREATE SCHEMA ${schema}`);
     await client.query(`SET search_path TO ${schema}`);
-    await client.query(`CREATE TABLE users (id UUID PRIMARY KEY DEFAULT gen_random_uuid())`);
+    await client.query(
+      `CREATE TABLE users (id UUID PRIMARY KEY DEFAULT gen_random_uuid())`,
+    );
     await client.query("BEGIN");
     await client.query(fs.readFileSync(MIGRATION_PATH, "utf8"));
     await client.query("COMMIT");
@@ -286,6 +407,8 @@ describeDb("partitionAuditLogs.sql against PostgreSQL", () => {
 
   function monthStart(offset: number, day = 1): Date {
     const now = new Date();
-    return new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, day));
+    return new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + offset, day),
+    );
   }
 });
