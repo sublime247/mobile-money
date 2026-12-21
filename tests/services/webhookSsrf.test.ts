@@ -22,14 +22,25 @@ jest.mock("../../src/models/merchantWebhook", () => ({
   })),
 }));
 
+import http from "http";
+import https from "https";
 import { MerchantWebhookService } from "../../src/services/merchantWebhookService";
 import {
   WebhookService,
+  createSafeWebhookAgents,
+  requestWithSafeWebhookAgents,
   type WebhookOutboxEntry,
   type WebhookOutboxModel,
 } from "../../src/services/webhook";
 import { WebhookDispatcherService } from "../../src/services/webhookService";
 import { TransactionStatus } from "../../src/models/transaction";
+import { SsrfBlockedError } from "../../src/security/ssrf";
+import {
+  createSsrfSafeLookup,
+  isBlockedPrivateOrReservedIp,
+  isPublicUnicastIp,
+  resolvePublicUnicastAddresses,
+} from "../../src/utils/networkSecurity";
 
 const SECRET = "a-very-strong-webhook-secret";
 const EVENT = "transaction.completed";
@@ -273,5 +284,287 @@ describe("SEP-31 receiving-anchor delivery SSRF guard", () => {
       "https://anchor.example/callback",
       expect.anything(),
     );
+  });
+});
+
+describe("networkSecurity IP validation helpers", () => {
+  it.each([
+    // Loopback 127.0.0.0/8
+    "127.0.0.1",
+    "127.255.255.254",
+    // RFC 1918 private ranges
+    "10.0.0.0",
+    "10.255.255.255",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.0.1",
+    "192.168.255.255",
+    // Link-local & cloud metadata 169.254.0.0/16
+    "169.254.0.1",
+    "169.254.169.254",
+    // Other non-public IPv4 ranges
+    "0.0.0.0",
+    "100.64.0.1",
+    "192.0.2.1",
+    "198.18.0.1",
+    "203.0.113.1",
+    "224.0.0.1",
+    "240.0.0.1",
+    "255.255.255.255",
+    // IPv6 unspecified, loopback, ULA, link-local, site-local, multicast, docs
+    "::",
+    "::1",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    "fe80::1",
+    "fe80::1%eth0",
+    "fec0::1",
+    "ff02::1",
+    "2001:db8::1",
+    // Embedded / tunneled IPv4 in IPv6
+    "::ffff:127.0.0.1",
+    "::ffff:10.0.0.5",
+    "::ffff:169.254.169.254",
+    "::ffff:172.16.5.5",
+    "::ffff:192.168.1.1",
+    "64:ff9b::127.0.0.1",
+    "2002:7f00:1::",
+    "2001:0::1",
+    // Invalid inputs fail closed
+    "",
+    "not-an-ip",
+    "999.999.999.999",
+  ])("blocks private, reserved, or invalid address %s", (ip) => {
+    expect(isPublicUnicastIp(ip)).toBe(false);
+    expect(isBlockedPrivateOrReservedIp(ip)).toBe(true);
+  });
+
+  it.each([
+    "1.1.1.1",
+    "8.8.8.8",
+    "93.184.216.34",
+    "172.15.255.255",
+    "172.32.0.1",
+    "192.167.255.255",
+    "192.169.0.1",
+    "2606:4700:4700::1111",
+    "[2606:4700:4700::1111]",
+    "::ffff:8.8.8.8",
+  ])("allows public unicast address %s", (ip) => {
+    expect(isPublicUnicastIp(ip)).toBe(true);
+    expect(isBlockedPrivateOrReservedIp(ip)).toBe(false);
+  });
+});
+
+describe("DNS rebinding protection and safe HTTP agents", () => {
+  it("resolves hostnames when every A and AAAA record is public unicast", async () => {
+    const records = await resolvePublicUnicastAddresses(
+      "hooks.example.com",
+      async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "2606:4700:4700::1111", family: 6 },
+      ],
+    );
+    expect(records).toEqual([
+      { address: "93.184.216.34", family: 4 },
+      { address: "2606:4700:4700::1111", family: 6 },
+    ]);
+  });
+
+  it("rejects mixed A/AAAA responses containing any private IP (DNS rebinding)", async () => {
+    await expect(
+      resolvePublicUnicastAddresses("rebind.example.com", async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "169.254.169.254", family: 4 },
+      ]),
+    ).rejects.toBeInstanceOf(SsrfBlockedError);
+
+    await expect(
+      resolvePublicUnicastAddresses("rebind-v6.example.com", async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "fd00::1", family: 6 },
+      ]),
+    ).rejects.toBeInstanceOf(SsrfBlockedError);
+  });
+
+  it("fails closed when DNS resolution returns empty or throws", async () => {
+    await expect(
+      resolvePublicUnicastAddresses("empty.example.com", async () => []),
+    ).rejects.toBeInstanceOf(SsrfBlockedError);
+
+    await expect(
+      resolvePublicUnicastAddresses("fail.example.com", async () => {
+        throw new Error("ENOTFOUND");
+      }),
+    ).rejects.toBeInstanceOf(SsrfBlockedError);
+  });
+
+  it("createSsrfSafeLookup pins validated records and respects family/all options", (done) => {
+    const lookup = createSsrfSafeLookup(async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "2606:4700:4700::1111", family: 6 },
+    ]);
+
+    lookup("hooks.example.com", { family: 6 }, (err, address, family) => {
+      expect(err).toBeNull();
+      expect(address).toBe("2606:4700:4700::1111");
+      expect(family).toBe(6);
+
+      lookup("hooks.example.com", { all: true }, (allErr, addresses) => {
+        expect(allErr).toBeNull();
+        expect(addresses).toEqual([
+          { address: "93.184.216.34", family: 4 },
+          { address: "2606:4700:4700::1111", family: 6 },
+        ]);
+        done();
+      });
+    });
+  });
+
+  it("createSsrfSafeLookup rejects rebinding to loopback or ULA", (done) => {
+    const lookup = createSsrfSafeLookup(async () => [
+      { address: "93.184.216.34", family: 4 },
+      { address: "fe80::1", family: 6 },
+    ]);
+
+    lookup("rebind.example.com", { family: 4 }, (err) => {
+      expect(err).toBeInstanceOf(SsrfBlockedError);
+      done();
+    });
+  });
+
+  it("createSafeWebhookAgents returns DNS-checked http and https agents", () => {
+    const agents = createSafeWebhookAgents(async () => [
+      { address: "93.184.216.34", family: 4 },
+    ]);
+    expect(agents.httpAgent).toBeInstanceOf(http.Agent);
+    expect(agents.httpsAgent).toBeInstanceOf(https.Agent);
+    expect(typeof agents.httpAgent.options.lookup).toBe("function");
+    expect(typeof agents.httpsAgent.options.lookup).toBe("function");
+  });
+
+  it("disables automatic HTTP redirects on outbound WebhookService fetch calls", async () => {
+    const fetchMock = jest
+      .fn()
+      .mockResolvedValue({ ok: true, status: 200, text: async () => "" });
+    const logger = { log: jest.fn(), warn: jest.fn(), error: jest.fn() };
+    const service = new WebhookService({
+      fetchImpl: fetchMock as unknown as typeof fetch,
+      webhookUrl: "https://hooks.example.com/events",
+      webhookSecret: SECRET,
+      logger,
+      maxAttempts: 1,
+    });
+
+    await service.sendTransactionEvent(EVENT, buildTransaction());
+    expect(fetchMock.mock.calls[0][1]).toEqual(
+      expect.objectContaining({ redirect: "error" }),
+    );
+
+    await service.sendFlatTransactionEvent(EVENT, {
+      ...buildTransaction(),
+      referenceNumber: "TXN-SSRF-0001",
+      phoneNumber: "+237670000000",
+      stellarAddress: `G${"A".repeat(55)}`,
+      createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    expect(fetchMock.mock.calls[1][1]).toEqual(
+      expect.objectContaining({ redirect: "error" }),
+    );
+
+    const outbox: WebhookOutboxModel = {
+      insert: jest.fn(),
+      findNextToProcess: jest.fn().mockResolvedValue([
+        {
+          id: "entry-redirect",
+          eventType: EVENT,
+          payload: {
+            event: EVENT,
+            timestamp: new Date().toISOString(),
+            data: { id: "abc-123" },
+          },
+          status: "pending",
+          attempts: 0,
+          maxAttempts: 3,
+          createdAt: new Date(),
+        },
+      ]),
+      update: jest.fn().mockResolvedValue(undefined),
+      delete: jest.fn(),
+    };
+
+    await service.processOutbox(outbox);
+    expect(fetchMock.mock.calls[2][1]).toEqual(
+      expect.objectContaining({ redirect: "error" }),
+    );
+  });
+
+  it("blocks 3xx redirects without following Location when using safe webhook agents", async () => {
+    const internalHit = jest.fn();
+    const internalServer = http.createServer((_req, res) => {
+      internalHit();
+      res.writeHead(200);
+      res.end("secret-metadata");
+    });
+    const redirectServer = http.createServer((_req, res) => {
+      const addr = internalServer.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      res.writeHead(302, { Location: `http://127.0.0.1:${port}/secret` });
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      internalServer.listen(0, "127.0.0.1", resolve),
+    );
+    await new Promise<void>((resolve) =>
+      redirectServer.listen(0, "127.0.0.1", resolve),
+    );
+
+    try {
+      const addr = redirectServer.address();
+      const port = typeof addr === "object" && addr ? addr.port : 0;
+      const bypassAgent = {
+        httpAgent: new http.Agent(),
+        httpsAgent: new https.Agent(),
+      };
+
+      await expect(
+        requestWithSafeWebhookAgents(
+          `http://127.0.0.1:${port}/hook`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ test: true }),
+          },
+          bypassAgent,
+        ),
+      ).rejects.toThrow(/Redirect responses are blocked/);
+      expect(internalHit).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve) =>
+        internalServer.close(() => resolve()),
+      );
+      await new Promise<void>((resolve) =>
+        redirectServer.close(() => resolve()),
+      );
+    }
+  });
+
+  it("blocks agent-backed request at connect time when DNS rebinds to a private IP", async () => {
+    const agents = createSafeWebhookAgents(async () => [
+      { address: "127.0.0.1", family: 4 },
+    ]);
+
+    await expect(
+      requestWithSafeWebhookAgents(
+        "http://rebind.example.com/hook",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ test: true }),
+        },
+        agents,
+      ),
+    ).rejects.toBeInstanceOf(SsrfBlockedError);
   });
 });
