@@ -6,6 +6,7 @@ import { Request, Response } from "express";
 jest.mock("@sentry/node", () => ({
   getCurrentScope: jest.fn().mockReturnValue({
     setContext: jest.fn(),
+    setTag: jest.fn(),
   }),
   addBreadcrumb: jest.fn(),
   init: jest.fn(),
@@ -18,6 +19,7 @@ describe("Sentry Middleware - PII Scrubbing", () => {
   let nextFunction: jest.Mock;
 
   beforeEach(() => {
+    jest.clearAllMocks();
     mockRequest = {
       method: "POST",
       url: "/api/transactions/deposit",
@@ -56,6 +58,41 @@ describe("Sentry Middleware - PII Scrubbing", () => {
     );
 
     expect(nextFunction).toHaveBeenCalled();
+  });
+
+  it("preserves the correlation ID in context and as a tag (#2683)", () => {
+    const scope = Sentry.getCurrentScope();
+    (mockRequest as any).correlationId = "corr-abc-123";
+
+    sentryBreadcrumbMiddleware(
+      mockRequest as Request,
+      mockResponse as Response,
+      nextFunction,
+    );
+
+    expect(scope.setContext).toHaveBeenCalledWith(
+      "request_info",
+      expect.objectContaining({
+        route: "/api/transactions/deposit",
+        correlationId: "corr-abc-123",
+      }),
+    );
+    expect(scope.setTag).toHaveBeenCalledWith(
+      "correlation_id",
+      "corr-abc-123",
+    );
+  });
+
+  it("does not set a correlation tag when the request has none", () => {
+    const scope = Sentry.getCurrentScope();
+
+    sentryBreadcrumbMiddleware(
+      mockRequest as Request,
+      mockResponse as Response,
+      nextFunction,
+    );
+
+    expect(scope.setTag).not.toHaveBeenCalled();
   });
 
   it("should record a breadcrumb with the user ID", () => {
@@ -131,6 +168,83 @@ describe("initSentry - environment tag and beforeSend scrubbing", () => {
     expect(result.request.headers.Cookie).toBe("[REDACTED]");
     expect(result.request.headers["X-Api-Key"]).toBe("[REDACTED]");
     expect(result.request.headers["Content-Type"]).toBe("application/json");
+  });
+
+  it("masks a Stellar secret seed embedded in an exception message (#2683)", () => {
+    initSentry("https://example-dsn@sentry.io/1");
+    const config = (Sentry.init as jest.Mock).mock.calls[0][0];
+
+    const event = {
+      exception: {
+        values: [
+          {
+            type: "Error",
+            value:
+              "Invalid signer: SBCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVWX",
+            stacktrace: { frames: [{ filename: "app.ts", lineno: 42 }] },
+          },
+        ],
+      },
+    };
+
+    const result = config.beforeSend(event);
+
+    expect(result.exception.values[0].value).toBe(
+      "Invalid signer: [REDACTED]",
+    );
+    // Stack frames are untouched so the trace stays debuggable.
+    expect(result.exception.values[0].stacktrace).toEqual(
+      event.exception.values[0].stacktrace,
+    );
+  });
+
+  it("masks a bare hex secret embedded in an exception message (#2683)", () => {
+    initSentry("https://example-dsn@sentry.io/1");
+    const config = (Sentry.init as jest.Mock).mock.calls[0][0];
+
+    const event = {
+      exception: {
+        values: [
+          {
+            type: "Error",
+            value:
+              "HMAC verification failed for secret a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+          },
+        ],
+      },
+    };
+
+    const result = config.beforeSend(event);
+
+    expect(result.exception.values[0].value).toBe(
+      "HMAC verification failed for secret [REDACTED]",
+    );
+  });
+
+  it("masks inline secrets in the top-level event message", () => {
+    initSentry("https://example-dsn@sentry.io/1");
+    const config = (Sentry.init as jest.Mock).mock.calls[0][0];
+
+    const event = {
+      message:
+        "Auth failed with Bearer abcdef123456.token-part and seed SBCDEFGHIJKLMNOPQRSTUVWXYZ234567ABCDEFGHIJKLMNOPQRSTUVWX",
+    };
+
+    const result = config.beforeSend(event);
+
+    expect(result.message).toBe(
+      "Auth failed with Bearer [REDACTED] and seed [REDACTED]",
+    );
+  });
+
+  it("leaves a transaction id short enough not to look like a secret untouched", () => {
+    initSentry("https://example-dsn@sentry.io/1");
+    const config = (Sentry.init as jest.Mock).mock.calls[0][0];
+
+    const event = { message: "Transaction tx-123 failed" };
+    const result = config.beforeSend(event);
+
+    expect(result.message).toBe("Transaction tx-123 failed");
   });
 
   it("leaves events without request data/headers untouched", () => {

@@ -22,6 +22,15 @@ export {
   stellarWalletSubentriesTotal,
   stellarWalletXlmBalance,
 } from "./stellarCollector";
+export {
+  startRuntimeHealthMonitor,
+  stopRuntimeHealthMonitor,
+  requestHeapSnapshot,
+  sampleHeapUsedRatio,
+  nodejsEventloopLagSeconds,
+  processHeapUsedRatio,
+  UnauthorizedHeapSnapshotError,
+} from "./runtimeHealth";
 
 // Pool saturation aliases are defined in src/utils/metrics.ts to keep
 // pool event emission cycle-free; re-exported above for compatibility.
@@ -191,6 +200,139 @@ export const deprecatedRouteHitsTotal = new Counter({
   labelNames: ["route", "client_id"] as const,
   registers: [register],
 });
+
+/**
+ * Transaction stage latency (#2686).
+ *
+ * Note: this histogram and its helpers are implemented and unit-tested, but
+ * are not wired into `src/services/transactionService.ts`. That service only
+ * implements listing/pagination, a stubbed `withdraw()`, and compliance-hold
+ * transitions - there is no cross-border swap pipeline in this codebase with
+ * `provider_collection` / `compliance_check` / `stellar_settlement` /
+ * `provider_payout` stages to instrument. Wiring stage timers into call
+ * sites that do not exist would fabricate data rather than measure anything
+ * real, so that integration is left for when such a pipeline exists.
+ */
+export const TRANSACTION_STAGES = [
+  "provider_collection",
+  "compliance_check",
+  "stellar_settlement",
+  "provider_payout",
+] as const;
+export type TransactionStage = (typeof TRANSACTION_STAGES)[number];
+export type TransactionStageOutcome = "success" | "failure";
+
+export const transactionStageDurationSeconds = new Histogram({
+  name: "transaction_stage_duration_seconds",
+  help: "Latency of each transaction-processing stage, in seconds",
+  labelNames: ["stage", "corridor", "provider", "outcome"] as const,
+  buckets: [0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120],
+  registers: [register],
+});
+
+/**
+ * Records one stage timing. Callers should prefer this over calling
+ * `.observe()` directly so the recorded outcome is always one of the two
+ * bounded values.
+ */
+export function recordTransactionStageDuration(
+  stage: TransactionStage,
+  corridor: string,
+  provider: string,
+  outcome: TransactionStageOutcome,
+  durationSeconds: number,
+): void {
+  transactionStageDurationSeconds.observe(
+    { stage, corridor, provider, outcome },
+    Math.max(0, durationSeconds),
+  );
+}
+
+/**
+ * Times an async stage operation and records its duration under `outcome:
+ * "success"` or `"failure"` depending on whether it threw. Rethrows.
+ */
+export async function timeTransactionStage<T>(
+  stage: TransactionStage,
+  corridor: string,
+  provider: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const startedAt = process.hrtime.bigint();
+  try {
+    const result = await fn();
+    recordTransactionStageDuration(
+      stage,
+      corridor,
+      provider,
+      "success",
+      Number(process.hrtime.bigint() - startedAt) / 1e9,
+    );
+    return result;
+  } catch (err) {
+    recordTransactionStageDuration(
+      stage,
+      corridor,
+      provider,
+      "failure",
+      Number(process.hrtime.bigint() - startedAt) / 1e9,
+    );
+    throw err;
+  }
+}
+
+/**
+ * Approximates p50/p95/p99 per stage from the histogram's cumulative bucket
+ * counts via linear interpolation within the bucket the quantile falls in.
+ * Prometheus itself does this with `histogram_quantile()` in PromQL; this
+ * gives an equivalent in-process estimate for an admin stats endpoint that
+ * doesn't query Prometheus directly.
+ */
+export async function getTransactionStageQuantiles(): Promise<
+  Record<TransactionStage, { p50: number; p95: number; p99: number; count: number }>
+> {
+  const metric = await transactionStageDurationSeconds.get();
+  const result = {} as Record<
+    TransactionStage,
+    { p50: number; p95: number; p99: number; count: number }
+  >;
+
+  for (const stage of TRANSACTION_STAGES) {
+    const buckets = metric.values
+      .filter((v) => {
+        const le = (v.labels as Record<string, string | number | undefined>).le;
+        return v.metricName?.endsWith("_bucket") && v.labels.stage === stage && le !== undefined;
+      })
+      .map((v) => {
+        const le = (v.labels as Record<string, string | number | undefined>).le;
+        return { le: le === "+Inf" ? Infinity : Number(le), count: v.value };
+      })
+      .sort((a, b) => a.le - b.le);
+
+    const totalCount = buckets.length > 0 ? buckets[buckets.length - 1].count : 0;
+    const quantileAt = (q: number): number => {
+      if (totalCount === 0) return 0;
+      const target = q * totalCount;
+      let previousLe = 0;
+      for (const bucket of buckets) {
+        if (bucket.count >= target) {
+          return bucket.le === Infinity ? previousLe : bucket.le;
+        }
+        previousLe = bucket.le;
+      }
+      return previousLe;
+    };
+
+    result[stage] = {
+      p50: quantileAt(0.5),
+      p95: quantileAt(0.95),
+      p99: quantileAt(0.99),
+      count: totalCount,
+    };
+  }
+
+  return result;
+}
 
 /** BullMQ stuck-job watchdog metrics (#2649). */
 export const stuckJobsTotal = new Gauge({
