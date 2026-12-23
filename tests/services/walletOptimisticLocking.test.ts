@@ -285,4 +285,58 @@ describePg("Wallet optimistic locking against PostgreSQL (#2291)", () => {
       version: 10,
     });
   });
+
+  /**
+   * Stress: 50 goroutine-equivalent parallel withdrawals of 5 each against
+   * a wallet seeded with 100.  At most 20 can succeed (100 / 5 = 20).
+   *
+   * Invariants checked:
+   *   - conservation: balance == 100 - succeeded × 5 (no lost updates, no
+   *     double-spend)
+   *   - version == succeeded (each committed write incremented exactly once)
+   *   - every failure is InsufficientFundsError or ConcurrentModificationError
+   *   - no negative balance
+   */
+  it("stress: 50 parallel withdrawals preserve balance conservation and version monotonicity", async () => {
+    // Reset wallet to 100 for a clean stress run.
+    await pool.query(`DELETE FROM customer_wallets WHERE user_id = $1`, [userId]);
+    await pool.query(
+      `INSERT INTO customer_wallets (user_id, currency, balance) VALUES ($1, 'XAF', 100)`,
+      [userId],
+    );
+
+    const CONCURRENCY = 50;
+    const AMOUNT = "5";
+
+    const results = await Promise.allSettled(
+      Array.from({ length: CONCURRENCY }, () =>
+        ledger.debitWallet(userId, "XAF", AMOUNT),
+      ),
+    );
+
+    const succeeded = results.filter((r) => r.status === "fulfilled").length;
+    const reasons = results
+      .filter((r): r is PromiseRejectedResult => r.status === "rejected")
+      .map((r) => r.reason);
+
+    const wallet = (await ledger.getWallet(userId, "XAF"))!;
+    const finalBalance = Number(wallet.balance);
+
+    // Conservation: exactly the debits that committed are reflected.
+    expect(finalBalance).toBe(100 - succeeded * 5);
+    // Version tracks committed writes one-to-one.
+    expect(wallet.version).toBe(succeeded);
+    // No overdraft.
+    expect(finalBalance).toBeGreaterThanOrEqual(0);
+    // Can't pay more than the initial balance allows.
+    expect(succeeded).toBeLessThanOrEqual(20);
+
+    // Every rejection must be a typed domain error — no unhandled panics.
+    for (const reason of reasons) {
+      expect(
+        reason instanceof InsufficientFundsError ||
+          reason instanceof ConcurrentModificationError,
+      ).toBe(true);
+    }
+  });
 });
