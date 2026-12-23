@@ -490,11 +490,31 @@ export async function detectStellarDiscrepancies(
   return report;
 }
 
-/** Persists a report and returns its id. */
+/**
+ * Map a Stellar DiscrepancyType to the reconciliation_discrepancies.type
+ * values consumed by the operator triage UI.
+ */
+function toReconciliationType(
+  type: DiscrepancyType,
+): "amount_mismatch" | "missing_on_stellar" | "unrecorded_on_chain" | "fee_mismatch" {
+  switch (type) {
+    case "amount_mismatch":    return "amount_mismatch";
+    case "fee_mismatch":       return "fee_mismatch";
+    case "missing_on_chain":   return "missing_on_stellar";
+    case "unrecorded_onchain": return "unrecorded_on_chain";
+  }
+}
+
+/**
+ * Persists a report summary row and writes individual discrepancy records with
+ * status `OPEN` to reconciliation_discrepancies for operator triage.
+ * Returns the report id.
+ */
 export async function saveDiscrepancyReport(
   report: DiscrepancyReport,
   db: Pick<Pool, "query"> = defaultPool,
 ): Promise<string> {
+  // 1. Insert the summary row into the existing stellar_discrepancy_reports table.
   const { rows } = await db.query<{ id: string }>(
     `INSERT INTO stellar_discrepancy_reports
        (period_start, period_end, accounts, summary, discrepancies, discrepancy_count)
@@ -508,5 +528,37 @@ export async function saveDiscrepancyReport(
       report.discrepancies.length,
     ],
   );
-  return rows[0].id;
+  const reportId = rows[0].id;
+
+  // 2. Write one OPEN triage record per discrepancy into reconciliation_discrepancies.
+  //    Uses ON CONFLICT DO NOTHING so the job is safely re-runnable.
+  if (report.discrepancies.length > 0) {
+    for (const d of report.discrepancies) {
+      await db.query(
+        `INSERT INTO reconciliation_discrepancies
+           (report_id, transaction_id, reference_number, type,
+            expected_value, actual_value, review_status)
+         VALUES ($1, $2, $3, $4, $5, $6, 'open')
+         ON CONFLICT DO NOTHING`,
+        [
+          reportId,
+          d.localId ?? null,
+          // Use the Stellar transaction hash as the canonical reference for operator lookup.
+          d.hash,
+          toReconciliationType(d.type),
+          // expected_value: what we recorded locally (or the on-chain amount for unrecorded).
+          d.expectedAmount ?? d.onChainAmount ?? null,
+          // actual_value: what we found on-chain (or the recorded fee for fee mismatches).
+          d.onChainAmount ?? d.onChainFeeXlm ?? null,
+        ],
+      );
+    }
+
+    logger.info(
+      { reportId, count: report.discrepancies.length },
+      "[stellar-discrepancy] Persisted OPEN triage records for operator review",
+    );
+  }
+
+  return reportId;
 }
