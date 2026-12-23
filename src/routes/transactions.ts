@@ -292,7 +292,8 @@ transactionRoutes.post(
 
 // Live transaction progress over Server-Sent Events. Clients reconnecting
 // with a `Last-Event-ID` header are replayed the events they missed from the
-// bounded ring buffer before live delivery resumes.
+// bounded ring buffer (or, for older ids, the Redis Stream replay log)
+// before live delivery resumes. Each frame carries a monotonic `id:`.
 transactionRoutes.get("/stream", authenticateToken, async (req, res) => {
   const userId = req.jwtUser?.userId;
   if (!userId) {

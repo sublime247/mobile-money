@@ -135,7 +135,7 @@ import adminAssetRoutes from "./routes/admin/assets";
 import settingsRoutes from "./routes/settings";
 import { statementsRoutes } from "./routes/statements";
 import { paymentLinkRoutes } from "./routes/paymentLinkRoutes";
-import { SEP24_INTERACTIVE_HTML } from "./services/sep24InteractivePage";
+import { renderSep24InteractivePage } from "./services/sep24InteractivePage";
 import providerStatusRouter from "./routes/providerStatus";
 import adminControllerRouter from "./controllers/adminController";
 import {
@@ -552,7 +552,9 @@ app.use("/api/statements", statementsRoutes);
 app.use("/api/monitoring", adminControllerRouter);
 app.get("/", interactiveSecurityMiddleware, (_req: Request, res: Response) => {
   res.setHeader("Content-Type", "text/html; charset=utf-8");
-  res.send(SEP24_INTERACTIVE_HTML);
+  const nonce =
+    typeof res.locals?.cspNonce === "string" ? res.locals.cspNonce : undefined;
+  res.send(renderSep24InteractivePage({ nonce }));
 });
 app.use("/", paymentLinkRoutes);
 
@@ -709,6 +711,14 @@ async function initializeRuntime(): Promise<void> {
 
     await layeredCache.init();
     console.log("Layered cache (L1/L2) initialized");
+
+    // SSE Last-Event-ID catch-up replay backed by Redis Streams (#2671)
+    const { configureTransactionEventStore, RedisStreamEventStore } =
+      await import("./services/transactionEventStream.js");
+    await configureTransactionEventStore(
+      new RedisStreamEventStore(redisClient as never),
+    );
+    console.log("SSE replay stream initialized");
 
     const { providerSettingsService } =
       await import("./services/providerSettingsService.js");

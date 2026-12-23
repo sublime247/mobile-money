@@ -150,6 +150,28 @@ export const configSchema = convict({
     },
   },
 
+  // API deprecation notices (#2672): RFC 8594 Sunset / Deprecation headers
+  apiDeprecation: {
+    routePrefixes: {
+      doc: "Comma-separated route prefixes (e.g. /api/v1/transactions) that are deprecated. Empty disables the notices.",
+      format: Array,
+      default: [] as string[],
+      env: "API_DEPRECATED_ROUTE_PREFIXES",
+    },
+    sunsetDate: {
+      doc: "ISO-8601 date after which deprecated routes may be removed; sent as the Sunset HTTP-date",
+      format: String,
+      default: "",
+      env: "API_DEPRECATION_SUNSET_DATE",
+    },
+    docsUrl: {
+      doc: 'Migration guide URL sent in the Link: <url>; rel="sunset" header',
+      format: String,
+      default: "https://docs.mobile-money.dev/api/migration",
+      env: "API_DEPRECATION_DOCS_URL",
+    },
+  },
+
   // CORS
   cors: {
     allowedOrigins: {

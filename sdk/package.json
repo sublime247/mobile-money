@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "type": "module",
   "description": "Official TypeScript & JavaScript SDK client for Mobile Money Bridge API",
+  "sideEffects": false,
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -40,6 +41,7 @@
   "author": "Stellar Wave Team",
   "license": "MIT",
   "devDependencies": {
-    "typescript": "^5.0.0"
+    "typescript": "^5.0.0",
+    "@types/node": "^20.0.0"
   }
 }

@@ -4,6 +4,7 @@ import { ReconciliationController } from "../controllers/reconciliationControlle
 import { requireAuth } from "../middleware/auth";
 import { requireFinanceAccess } from "../middleware/requireFinanceAccess";
 import {
+  downloadMonthlyCustomerStatement,
   getBankStatementImportLines,
   listBankStatementImports,
   uploadBankStatement,
@@ -57,6 +58,14 @@ router.get(
   requireAuth,
   requireFinanceAccess,
   getBankStatementImportLines,
+);
+
+// Monthly double-entry ledger PDF customer statement with SHA-256 footer (#2634).
+router.get(
+  "/statements/:customerId/:year/:month",
+  requireAuth,
+  requireFinanceAccess,
+  downloadMonthlyCustomerStatement,
 );
 
 // On-chain (Horizon) vs local ledger discrepancy reports. Finance operators only.

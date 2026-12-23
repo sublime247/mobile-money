@@ -18,14 +18,22 @@ import {
   WebhookDlqFilter,
   WebhookDlqQueue,
 } from "../queue/webhookDlqService";
+import {
+  DlqReplayDependencies,
+  parseOlderThan,
+  replayDlqJobs,
+} from "../queue/dlqHandler";
 
-export type DlqCommand = "list" | "retry" | "purge";
+export type DlqCommand = "list" | "retry" | "purge" | "replay";
 
 export interface ManageDlqArgs {
   command?: DlqCommand;
   merchant?: string;
   all: boolean;
   errorMatch?: string;
+  queueName?: string;
+  errorCode?: string;
+  olderThan?: number;
   limit?: number;
   dryRun: boolean;
   yes: boolean;
@@ -33,6 +41,7 @@ export interface ManageDlqArgs {
 
 export interface ManageDlqDeps {
   queue?: WebhookDlqQueue;
+  dlqDeps?: DlqReplayDependencies;
   /** Returns true when the operator confirms a destructive action. */
   confirm?: (question: string) => Promise<boolean>;
   out?: (line: string) => void;
@@ -41,12 +50,15 @@ export interface ManageDlqDeps {
   interactive?: boolean;
 }
 
-const USAGE = `Usage: manage-dlq <list|retry|purge> [options]
+const USAGE = `Usage: manage-dlq <list|retry|purge|replay> [options]
 
 Options:
   --merchant <id>        only failures owned by this merchant ID
   --all                  required for retry/purge when --merchant is not given
   --error-match <text>   case-insensitive substring or /regex/flags on the error
+  --queue-name <name>    filter DLQ replay by source queue name
+  --error-code <code>    filter DLQ replay by failure error code
+  --older-than <ts>      filter DLQ replay by timestamp (ISO-8601 or epoch ms)
   --limit <n>            process at most n entries (oldest first)
   --dry-run              report what would change without changing it
   --yes                  skip the purge confirmation prompt
@@ -70,7 +82,9 @@ export function parseManageDlqArgs(argv: string[]): ManageDlqArgs {
       case "list":
       case "retry":
       case "purge":
-        if (args.command) throw new Error(`Unexpected extra command "${token}"`);
+      case "replay":
+        if (args.command)
+          throw new Error(`Unexpected extra command "${token}"`);
         args.command = token;
         break;
       case "--merchant":
@@ -80,6 +94,20 @@ export function parseManageDlqArgs(argv: string[]): ManageDlqArgs {
         break;
       case "--error-match":
         args.errorMatch = readValue(argv, i, token);
+        i++;
+        break;
+      case "--queue-name":
+        args.queueName = readValue(argv, i, token).trim();
+        if (!args.queueName) throw new Error("--queue-name must not be empty");
+        i++;
+        break;
+      case "--error-code":
+        args.errorCode = readValue(argv, i, token).trim();
+        if (!args.errorCode) throw new Error("--error-code must not be empty");
+        i++;
+        break;
+      case "--older-than":
+        args.olderThan = parseOlderThan(readValue(argv, i, token));
         i++;
         break;
       case "--limit": {
@@ -113,7 +141,11 @@ export function parseManageDlqArgs(argv: string[]): ManageDlqArgs {
   if (args.merchant && args.all) {
     throw new Error("Use either --merchant or --all, not both");
   }
-  if ((args.command === "retry" || args.command === "purge") && !args.merchant && !args.all) {
+  if (
+    (args.command === "retry" || args.command === "purge") &&
+    !args.merchant &&
+    !args.all
+  ) {
     throw new Error(`${args.command} needs --merchant <id> or --all`);
   }
   return args;
@@ -129,9 +161,14 @@ function toFilter(args: ManageDlqArgs): WebhookDlqFilter {
 
 /** Ask a yes/no question on the terminal. Defaults to "no". */
 export async function promptYesNo(question: string): Promise<boolean> {
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
   try {
-    const answer = await new Promise<string>((resolve) => rl.question(question, resolve));
+    const answer = await new Promise<string>((resolve) =>
+      rl.question(question, resolve),
+    );
     return /^(y|yes)$/i.test(answer.trim());
   } finally {
     rl.close();
@@ -172,8 +209,47 @@ export async function runManageDlq(
     return 0;
   }
 
+  if (args.command === "replay") {
+    if (!deps.dlqDeps) {
+      err("DLQ replay dependencies are not configured");
+      return 1;
+    }
+    const result = await replayDlqJobs(
+      {
+        queueName: args.queueName,
+        errorCode: args.errorCode,
+        olderThan: args.olderThan,
+        limit: args.limit,
+        dryRun: args.dryRun,
+      },
+      deps.dlqDeps,
+    );
+    if (result.dryRun) {
+      out(`Dry run: ${result.matched} DLQ job(s) would be replayed`);
+      for (const jobId of result.matchedJobIds) {
+        out(`  - ${jobId}`);
+      }
+      return 0;
+    }
+    out(
+      `Replayed ${result.replayed} of ${result.matched} DLQ job(s) (skipped ${result.skippedTerminal.length} terminal)`,
+    );
+    for (const skipped of result.skippedTerminal) {
+      out(
+        `  skipped job ${skipped.jobId}: transaction ${skipped.transactionId} is ${skipped.status}`,
+      );
+    }
+    for (const failure of result.errors) {
+      err(`job ${failure.jobId}: ${failure.message}`);
+    }
+    return result.errors.length > 0 ? 1 : 0;
+  }
+
   if (args.command === "retry") {
-    const result = await replayWebhookDlq({ ...filter, dryRun: args.dryRun }, deps.queue);
+    const result = await replayWebhookDlq(
+      { ...filter, dryRun: args.dryRun },
+      deps.queue,
+    );
     if (result.dryRun) {
       out(`Dry run: ${result.matched} failed webhook(s) would be re-queued`);
       return 0;
@@ -198,7 +274,9 @@ export async function runManageDlq(
   if (!args.yes) {
     const interactive = deps.interactive ?? Boolean(process.stdin.isTTY);
     if (!interactive) {
-      err("purge needs confirmation: rerun with --yes in a non-interactive shell");
+      err(
+        "purge needs confirmation: rerun with --yes in a non-interactive shell",
+      );
       return 1;
     }
     const confirmed = await (deps.confirm ?? promptYesNo)(
@@ -221,9 +299,12 @@ export async function runManageDlq(
 if (require.main === module) {
   runManageDlq(process.argv.slice(2))
     .then(async (code) => {
-      const { getDefaultWebhookDlqQueue } = await import("../queue/webhookDlqService.js");
+      const { getDefaultWebhookDlqQueue } =
+        await import("../queue/webhookDlqService.js");
       try {
-        const queue = (await getDefaultWebhookDlqQueue()) as unknown as { close?: () => Promise<void> };
+        const queue = (await getDefaultWebhookDlqQueue()) as unknown as {
+          close?: () => Promise<void>;
+        };
         await queue.close?.();
       } finally {
         process.exit(code);

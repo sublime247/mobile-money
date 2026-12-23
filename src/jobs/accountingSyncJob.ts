@@ -1,187 +1,316 @@
+/**
+ * AccountingSyncJob
+ *
+ * Pushes settled mobile-money and Stellar journal entries to Xero / QuickBooks
+ * in batches, tracking a watermark per connection so network interruptions
+ * resume without duplicating entries.
+ *
+ * Watermark strategy:
+ *   Each connection has a row in `accounting_sync_watermarks`
+ *   (connection_id PK, last_synced_at TIMESTAMPTZ).  On each run we fetch all
+ *   transactions whose `updated_at > last_synced_at` and push them in one
+ *   batch per connection.  On success the watermark is advanced to the
+ *   `MAX(updated_at)` of the processed batch.  On failure the watermark is
+ *   left unchanged so the next run retries the same window.
+ *
+ * Deduplication:
+ *   Before pushing each transaction the job checks `accounting_sync_queue`
+ *   (transaction_id, connection_id, status).  Rows with status = 'synced'
+ *   are skipped.  New or 'failed' rows are (re-)pushed.
+ *
+ * Token refresh:
+ *   `AccountingService.ensureConnectionTokenValid` is called once per
+ *   connection at the start of each batch so a stale token never causes a
+ *   mid-batch failure.
+ */
+
 import cron from "node-cron";
+import { pool } from "../config/database";
 import { AccountingService } from "../services/accounting";
 import { withSingletonLock } from "./jobLock";
+import logger from "../utils/logger";
 
-const logger = console;
+// ── Types ─────────────────────────────────────────────────────────────────────
+
+export interface SyncBatchResult {
+  connectionId: string;
+  provider: string;
+  attempted: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  newWatermark: string | null;
+  error: string | null;
+}
+
+export interface AccountingSyncJobResult {
+  date: string;
+  connections: SyncBatchResult[];
+  totalSucceeded: number;
+  totalFailed: number;
+}
+
+// ── Watermark helpers ─────────────────────────────────────────────────────────
+
+/**
+ * Read the last-synced watermark for a connection.
+ * Returns the epoch when no watermark exists (sync everything from the start).
+ */
+async function getWatermark(connectionId: string): Promise<Date> {
+  const result = await pool.query<{ last_synced_at: Date }>(
+    `SELECT last_synced_at
+       FROM accounting_sync_watermarks
+      WHERE connection_id = $1`,
+    [connectionId],
+  );
+  return result.rows[0]?.last_synced_at ?? new Date(0);
+}
+
+/**
+ * Advance the watermark to `newTs` only when it is strictly newer than the
+ * stored value.  Uses an upsert so the first call also creates the row.
+ */
+async function advanceWatermark(
+  connectionId: string,
+  newTs: Date,
+): Promise<void> {
+  await pool.query(
+    `INSERT INTO accounting_sync_watermarks (connection_id, last_synced_at)
+     VALUES ($1, $2)
+     ON CONFLICT (connection_id)
+     DO UPDATE SET last_synced_at = GREATEST(accounting_sync_watermarks.last_synced_at, EXCLUDED.last_synced_at)`,
+    [connectionId, newTs],
+  );
+}
+
+// ── Transaction fetching ──────────────────────────────────────────────────────
+
+interface SyncableTransaction {
+  id: string;
+  user_id: string;
+  type: string;
+  amount: number;
+  fee: number;
+  currency: string;
+  reference_number: string;
+  provider: string;
+  created_at: Date;
+  updated_at: Date;
+}
+
+async function fetchPendingTransactions(
+  connectionId: string,
+  since: Date,
+  batchSize = 500,
+): Promise<SyncableTransaction[]> {
+  // Pull settled transactions that are either new or previously failed for
+  // this connection.  "new" means no row in accounting_sync_queue yet.
+  const result = await pool.query<SyncableTransaction>(
+    `SELECT
+         t.id,
+         t.user_id,
+         t.type,
+         t.amount::float AS amount,
+         COALESCE(t.fee, 0)::float AS fee,
+         COALESCE(t.currency, 'USD') AS currency,
+         t.reference_number,
+         COALESCE(t.provider, '') AS provider,
+         t.created_at,
+         t.updated_at
+       FROM transactions t
+       LEFT JOIN accounting_sync_queue q
+         ON q.transaction_id = t.id AND q.connection_id = $1
+      WHERE t.status = 'completed'
+        AND t.updated_at > $2
+        AND (q.status IS NULL OR q.status = 'failed')
+      ORDER BY t.updated_at ASC
+      LIMIT $3`,
+    [connectionId, since, batchSize],
+  );
+  return result.rows;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 
 export class AccountingSyncJob {
   private accountingService: AccountingService;
-  private isRunning: boolean = false;
+  private isRunning = false;
 
-  constructor() {
-    this.accountingService = new AccountingService();
+  constructor(accountingService?: AccountingService) {
+    this.accountingService = accountingService ?? new AccountingService();
   }
 
   start(): void {
-    // Run daily at 2 AM UTC
+    // Daily full-sync at 02:00 UTC
     cron.schedule("0 2 * * *", async () => {
-      if (this.isRunning) {
-        logger.warn("Accounting sync job already running, skipping");
-        return;
-      }
-
-      // Shares one lock key with the fee sync so the two never overlap across replicas.
-      await withSingletonLock("accounting-sync", () => this.runDailySync(), {
+      await withSingletonLock("accounting-sync", () => this.runSync(), {
         ttlMs: 2 * 60 * 60_000,
       });
     });
 
-    // Also run hourly for fee revenue sync (more frequent for better tracking)
+    // Hourly watermark-based incremental sync
     cron.schedule("0 * * * *", async () => {
-      if (this.isRunning) {
-        logger.warn("Accounting sync job already running, skipping fee sync");
-        return;
-      }
-
-      await withSingletonLock("accounting-sync", () => this.runFeeRevenueSync(), {
+      await withSingletonLock("accounting-sync", () => this.runSync(), {
         ttlMs: 2 * 60 * 60_000,
       });
     });
 
-    logger.info("Accounting sync jobs scheduled");
+    logger.info("[AccountingSyncJob] Scheduled (daily 02:00 + hourly)");
   }
 
-  private async runDailySync(): Promise<void> {
-    this.isRunning = true;
-    const yesterday = new Date();
-    yesterday.setDate(yesterday.getDate() - 1);
-    const dateStr = yesterday.toISOString().split("T")[0];
+  /**
+   * Run one sync cycle across all active connections.
+   * Idempotent: safe to call multiple times; watermarks prevent double-posting.
+   */
+  async runSync(date?: string): Promise<AccountingSyncJobResult> {
+    if (this.isRunning) {
+      logger.warn("[AccountingSyncJob] Already running — skipping");
+      return {
+        date: date ?? new Date().toISOString().slice(0, 10),
+        connections: [],
+        totalSucceeded: 0,
+        totalFailed: 0,
+      };
+    }
 
-    logger.info(`Starting daily accounting sync for ${dateStr}`);
+    this.isRunning = true;
+    const runDate = date ?? new Date().toISOString().slice(0, 10);
+    logger.info("[AccountingSyncJob] Starting sync cycle", { date: runDate });
+
+    const batchResults: SyncBatchResult[] = [];
+    let totalSucceeded = 0;
+    let totalFailed = 0;
 
     try {
-      // Get all active connections
       const connections = await this.getAllActiveConnections();
 
-      for (const connection of connections) {
-        try {
-          logger.info(
-            `Syncing P&L for connection ${connection.id} (${connection.provider})`,
-          );
-
-          const syncLog = await this.accountingService.syncDailyPnL(
-            connection.id,
-            dateStr,
-          );
-
-          if (syncLog.status === "completed") {
-            logger.info(`P&L sync completed for connection ${connection.id}`);
-          } else {
-            logger.error(
-              `P&L sync failed for connection ${connection.id}: ${syncLog.errorMessage}`,
-            );
-          }
-        } catch (error) {
-          logger.error(
-            `Error syncing P&L for connection ${connection.id}:`,
-            error,
-          );
-        }
+      for (const conn of connections) {
+        const batchResult = await this.syncConnection(conn.id, conn.provider);
+        batchResults.push(batchResult);
+        totalSucceeded += batchResult.succeeded;
+        totalFailed += batchResult.failed;
       }
-
-      logger.info(`Daily accounting sync completed for ${dateStr}`);
-    } catch (error) {
-      logger.error(`Error in daily accounting sync:`, error);
     } finally {
       this.isRunning = false;
     }
+
+    logger.info("[AccountingSyncJob] Sync cycle complete", {
+      date: runDate,
+      totalSucceeded,
+      totalFailed,
+    });
+
+    return { date: runDate, connections: batchResults, totalSucceeded, totalFailed };
   }
 
-  private async runFeeRevenueSync(): Promise<void> {
-    this.isRunning = true;
-    const today = new Date().toISOString().split("T")[0];
-
-    logger.info(`Starting fee revenue sync for ${today}`);
+  /**
+   * Sync a single connection:
+   *   1. Refresh OAuth token if expired.
+   *   2. Fetch transactions since the watermark.
+   *   3. Push each in turn, skipping already-synced ones.
+   *   4. Advance watermark on success.
+   */
+  async syncConnection(
+    connectionId: string,
+    provider: string,
+  ): Promise<SyncBatchResult> {
+    const result: SyncBatchResult = {
+      connectionId,
+      provider,
+      attempted: 0,
+      succeeded: 0,
+      skipped: 0,
+      failed: 0,
+      newWatermark: null,
+      error: null,
+    };
 
     try {
-      // Get all active connections
-      const connections = await this.getAllActiveConnections();
+      // ── 1. Ensure token is valid before the batch ──────────────────────
+      await this.accountingService.ensureConnectionTokenValid(connectionId);
 
-      for (const connection of connections) {
+      // ── 2. Fetch pending transactions since watermark ──────────────────
+      const watermark = await getWatermark(connectionId);
+      const transactions = await fetchPendingTransactions(connectionId, watermark);
+
+      if (transactions.length === 0) {
+        logger.debug("[AccountingSyncJob] No new transactions", { connectionId });
+        return result;
+      }
+
+      result.attempted = transactions.length;
+      let maxUpdatedAt = watermark;
+
+      // ── 3. Push each transaction ───────────────────────────────────────
+      for (const tx of transactions) {
         try {
-          logger.info(
-            `Syncing fee revenue for connection ${connection.id} (${connection.provider})`,
-          );
+          await this.accountingService.syncTransaction({
+            id: tx.id,
+            userId: tx.user_id,
+            type: tx.type,
+            amount: tx.amount,
+            fee: tx.fee,
+            currency: tx.currency,
+            referenceNumber: tx.reference_number,
+            provider: tx.provider,
+            createdAt: tx.created_at,
+          });
 
-          const syncLog = await this.accountingService.syncFeeRevenue(
-            connection.id,
-            today,
-          );
+          result.succeeded++;
 
-          if (syncLog.status === "completed") {
-            logger.info(
-              `Fee revenue sync completed for connection ${connection.id}`,
-            );
-          } else {
-            logger.error(
-              `Fee revenue sync failed for connection ${connection.id}: ${syncLog.errorMessage}`,
-            );
+          if (tx.updated_at > maxUpdatedAt) {
+            maxUpdatedAt = tx.updated_at;
           }
-        } catch (error) {
-          logger.error(
-            `Error syncing fee revenue for connection ${connection.id}:`,
-            error,
-          );
+        } catch (err) {
+          result.failed++;
+          logger.error("[AccountingSyncJob] Transaction sync failed", {
+            connectionId,
+            transactionId: tx.id,
+            error: (err as Error).message,
+          });
         }
       }
 
-      logger.info(`Fee revenue sync completed for ${today}`);
-    } catch (error) {
-      logger.error(`Error in fee revenue sync:`, error);
-    } finally {
-      this.isRunning = false;
+      // ── 4. Advance watermark only when at least one succeeded ──────────
+      if (result.succeeded > 0 && maxUpdatedAt > watermark) {
+        await advanceWatermark(connectionId, maxUpdatedAt);
+        result.newWatermark = maxUpdatedAt.toISOString();
+      }
+    } catch (err) {
+      result.error = (err as Error).message;
+      logger.error("[AccountingSyncJob] Connection sync failed", {
+        connectionId,
+        error: result.error,
+      });
     }
+
+    return result;
   }
+
+  // ── Manual triggers (admin / testing) ────────────────────────────────────
+
+  async triggerSync(date?: string): Promise<AccountingSyncJobResult> {
+    return this.runSync(date);
+  }
+
+  /** Reset watermark for a connection (useful for full re-sync). */
+  async resetWatermark(connectionId: string): Promise<void> {
+    await pool.query(
+      `DELETE FROM accounting_sync_watermarks WHERE connection_id = $1`,
+      [connectionId],
+    );
+    logger.info("[AccountingSyncJob] Watermark reset", { connectionId });
+  }
+
+  // ── Private helpers ───────────────────────────────────────────────────────
 
   private async getAllActiveConnections(): Promise<
     Array<{ id: string; provider: string }>
   > {
-    const { pool } = await import("../config/database.js");
-    const result = await pool.query(
-      "SELECT id, provider FROM accounting_connections WHERE is_active = true",
+    const result = await pool.query<{ id: string; provider: string }>(
+      "SELECT id, provider FROM accounting_connections WHERE is_active = true ORDER BY created_at ASC",
     );
     return result.rows;
-  }
-
-  // Manual trigger methods for testing and admin purposes
-  async triggerDailySync(date?: string): Promise<void> {
-    if (this.isRunning) {
-      throw new Error("Sync job is already running");
-    }
-
-    const syncDate =
-      date ||
-      new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().split("T")[0];
-
-    this.isRunning = true;
-    try {
-      const connections = await this.getAllActiveConnections();
-
-      for (const connection of connections) {
-        await this.accountingService.syncDailyPnL(connection.id, syncDate);
-      }
-    } finally {
-      this.isRunning = false;
-    }
-  }
-
-  async triggerFeeRevenueSync(date?: string): Promise<void> {
-    if (this.isRunning) {
-      throw new Error("Sync job is already running");
-    }
-
-    const syncDate = date || new Date().toISOString().split("T")[0];
-
-    this.isRunning = true;
-    try {
-      const connections = await this.getAllActiveConnections();
-
-      for (const connection of connections) {
-        await this.accountingService.syncFeeRevenue(connection.id, syncDate);
-      }
-    } finally {
-      this.isRunning = false;
-    }
   }
 }
 

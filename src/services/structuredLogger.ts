@@ -4,7 +4,439 @@ import path from "path";
 import util from "util";
 import { randomUUID } from "crypto";
 import zlib from "zlib";
-import { redact } from "../utils/redact";
+import {
+  CIRCULAR_REF,
+  DEFAULT_REDACT_MAX_DEPTH,
+  isSensitiveKey,
+  MAX_DEPTH_EXCEEDED,
+  REDACTED,
+} from "../utils/redact";
+
+export const REDACTION_MAX_DEPTH = DEFAULT_REDACT_MAX_DEPTH;
+export const REDACTION_PLACEHOLDER = REDACTED;
+export const CIRCULAR_PLACEHOLDER = CIRCULAR_REF;
+export const MAX_DEPTH_PLACEHOLDER = MAX_DEPTH_EXCEEDED;
+
+export const SENSITIVE_LOG_KEYS = [
+  "authorization",
+  "cookie",
+  "secret",
+  "seed",
+  "privateKey",
+  "pin",
+  "otp",
+  "token",
+] as const;
+
+export interface RedactSerializerOptions {
+  /** Maximum object nesting depth to recursively inspect (default: 5). */
+  maxDepth?: number;
+  /** Log level (e.g. "debug", "info", "warn", "error"). */
+  level?: string;
+  /** Whether to mask MSISDNs and national IDs unless explicitly hashed (default: true). */
+  maskPii?: boolean;
+}
+
+const EXPLICIT_HASH_VALUE_PATTERN =
+  /^(?:(?:sha256|sha384|sha512|hmac|hash|hashed|blake2b|pbkdf2):[A-Za-z0-9+/=._$-]{8,}|\$argon2id?\$[^\s]+|\$2[aby]\$\d{2}\$[^\s]+)$/i;
+
+const HASHED_IDENTIFIER_KEY_PATTERN =
+  /(?:^|[_-])(?:hashed|hash)$|^hashed[_-]?|(?:msisdn|phone|mobile|national[_-]?id|identity|id[_-]?number)[_-]?hash$/i;
+
+const MSISDN_KEY_PATTERN =
+  /^(?:(?:subscriber|payer|payee|customer|sender|recipient|user)[_ -]?)?(?:msisdn|phone(?:[_ -]?number)?|mobile(?:[_ -]?number)?|telephone)$/i;
+
+const NATIONAL_ID_KEY_PATTERN =
+  /^(?:(?:customer|user|subscriber)[_ -]?)?(?:national[_ -]?id(?:[_ -]?number)?|(?:identity|id)[_ -]?number|nin|ssn)$/i;
+
+const TWO_DIGIT_CALLING_CODES = new Set([
+  "20",
+  "27",
+  "30",
+  "31",
+  "32",
+  "33",
+  "34",
+  "36",
+  "39",
+  "40",
+  "41",
+  "43",
+  "44",
+  "45",
+  "46",
+  "47",
+  "48",
+  "49",
+  "51",
+  "52",
+  "53",
+  "54",
+  "55",
+  "56",
+  "57",
+  "58",
+  "60",
+  "61",
+  "62",
+  "63",
+  "64",
+  "65",
+  "66",
+  "81",
+  "82",
+  "84",
+  "86",
+  "90",
+  "91",
+  "92",
+  "93",
+  "94",
+  "95",
+  "98",
+]);
+
+const INLINE_BEARER_PATTERN = /Bearer\s+[A-Za-z0-9\-._~+/]+=*/g;
+const INLINE_STELLAR_SECRET_PATTERN = /\bS[A-Z2-7]{55}\b/g;
+const INLINE_E164_PHONE_PATTERN =
+  /(?<![\w+])\+[1-9](?:[ .()-]?\d){7,14}(?![ .()-]?\d)/g;
+const INLINE_NATIONAL_ID_KV_PATTERN =
+  /\b((?:customer[_ -]?)?(?:national[_ -]?id(?:[_ -]?number)?|(?:identity|id)[_ -]?number))\s*([=:])\s*(['"]?)([^\s'",}]+)\3/gi;
+
+export function isExplicitlyHashedValue(value: unknown): boolean {
+  return (
+    typeof value === "string" && EXPLICIT_HASH_VALUE_PATTERN.test(value.trim())
+  );
+}
+
+export function isHashedIdentifierKey(key: string): boolean {
+  return HASHED_IDENTIFIER_KEY_PATTERN.test(key);
+}
+
+export function isMsisdnKey(key: string): boolean {
+  return !isHashedIdentifierKey(key) && MSISDN_KEY_PATTERN.test(key);
+}
+
+export function isNationalIdKey(key: string): boolean {
+  return !isHashedIdentifierKey(key) && NATIONAL_ID_KEY_PATTERN.test(key);
+}
+
+export function maskMsisdn(value: unknown): string {
+  if (isExplicitlyHashedValue(value)) {
+    return (value as string).trim();
+  }
+  if (typeof value !== "string" && typeof value !== "number") {
+    return REDACTION_PLACEHOLDER;
+  }
+  const raw = String(value).trim();
+  if (/^\+?[1-9]?\d{0,2}\*{3,}\d{2,4}$/.test(raw)) {
+    return raw;
+  }
+  const digits = raw.replace(/[ .()-]/g, "");
+  if (!/^\+?\d{7,15}$/.test(digits)) {
+    return REDACTION_PLACEHOLDER;
+  }
+  const hasPlus = digits.startsWith("+");
+  const normalized = hasPlus ? digits.slice(1) : digits;
+  const suffix = normalized.slice(-3);
+
+  if (hasPlus || normalized.length >= 11) {
+    let code: string;
+    if (normalized.startsWith("1") || normalized.startsWith("7")) {
+      code = normalized.slice(0, 1);
+    } else if (TWO_DIGIT_CALLING_CODES.has(normalized.slice(0, 2))) {
+      code = normalized.slice(0, 2);
+    } else {
+      code = normalized.slice(0, 3);
+    }
+    return `+${code}*****${suffix}`;
+  }
+
+  return `******${suffix}`;
+}
+
+export function maskNationalId(value: unknown): string {
+  if (isExplicitlyHashedValue(value)) {
+    return (value as string).trim();
+  }
+  return REDACTION_PLACEHOLDER;
+}
+
+/**
+ * Scrubs secrets embedded inline in free-text (exception messages, stack
+ * traces, log lines) rather than held as a structured field value. Exported
+ * so callers outside the logger — e.g. Sentry's `beforeSend` (#2683) — can
+ * apply the same inline-secret patterns to text they did not originate.
+ */
+export function scrubInlineString(text: string, maskPii: boolean): string {
+  if (isExplicitlyHashedValue(text)) {
+    return text;
+  }
+
+  let result = text
+    .replace(INLINE_BEARER_PATTERN, `Bearer ${REDACTION_PLACEHOLDER}`)
+    .replace(INLINE_STELLAR_SECRET_PATTERN, REDACTION_PLACEHOLDER);
+
+  if (maskPii) {
+    result = result
+      .replace(INLINE_E164_PHONE_PATTERN, (match) => maskMsisdn(match))
+      .replace(
+        INLINE_NATIONAL_ID_KV_PATTERN,
+        (match, key: string, sep: string, quote: string, val: string) => {
+          if (isExplicitlyHashedValue(val)) {
+            return match;
+          }
+          return `${key}${sep}${quote}${REDACTION_PLACEHOLDER}${quote}`;
+        },
+      );
+  }
+
+  return result;
+}
+
+function tryParseJsonContainer(
+  value: string,
+): Record<string, unknown> | unknown[] | null {
+  const trimmed = value.trim();
+  if (
+    !(trimmed.startsWith("{") && trimmed.endsWith("}")) &&
+    !(trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (typeof parsed === "object" && parsed !== null) {
+      return parsed as Record<string, unknown> | unknown[];
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function redactRecursive(
+  value: unknown,
+  depth: number,
+  maxDepth: number,
+  maskPii: boolean,
+  ancestors: WeakSet<object>,
+): unknown {
+  if (value === null || value === undefined) {
+    return value;
+  }
+
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+
+  if (typeof value === "string") {
+    const parsed = tryParseJsonContainer(value);
+    if (parsed !== null) {
+      return JSON.stringify(
+        redactRecursive(parsed, depth, maxDepth, maskPii, ancestors),
+      );
+    }
+    return scrubInlineString(value, maskPii);
+  }
+
+  if (typeof value !== "object") {
+    return value;
+  }
+
+  if (ancestors.has(value)) {
+    return CIRCULAR_PLACEHOLDER;
+  }
+
+  if (depth > maxDepth) {
+    return MAX_DEPTH_PLACEHOLDER;
+  }
+
+  ancestors.add(value);
+  try {
+    if (value instanceof Date) {
+      return value.toISOString();
+    }
+
+    if (value instanceof RegExp) {
+      return value.toString();
+    }
+
+    if (value instanceof Error) {
+      const errObj = value as Error & {
+        code?: string | number;
+        cause?: unknown;
+        [key: string]: unknown;
+      };
+      const serialized: JsonRecord = {
+        name: errObj.name,
+        message: scrubInlineString(errObj.message, maskPii),
+        stack:
+          typeof errObj.stack === "string"
+            ? scrubInlineString(errObj.stack, maskPii)
+            : errObj.stack,
+      };
+      if (errObj.code !== undefined) {
+        serialized.code = String(errObj.code);
+      }
+      if (errObj.cause !== undefined) {
+        serialized.cause = redactRecursive(
+          errObj.cause,
+          depth + 1,
+          maxDepth,
+          maskPii,
+          ancestors,
+        );
+      }
+      for (const key of Object.keys(errObj)) {
+        if (key === "name" || key === "message" || key === "stack" || key === "code") {
+          continue;
+        }
+        serialized[key] = redactFieldValue(
+          key,
+          errObj[key],
+          depth + 1,
+          maxDepth,
+          maskPii,
+          ancestors,
+        );
+      }
+      return serialized;
+    }
+
+    if (Array.isArray(value)) {
+      return value.map((item) =>
+        redactRecursive(item, depth + 1, maxDepth, maskPii, ancestors),
+      );
+    }
+
+    const out: JsonRecord = {};
+    for (const [key, entry] of Object.entries(value as JsonRecord)) {
+      out[key] = redactFieldValue(
+        key,
+        entry,
+        depth + 1,
+        maxDepth,
+        maskPii,
+        ancestors,
+      );
+    }
+    return out;
+  } finally {
+    ancestors.delete(value);
+  }
+}
+
+function redactFieldValue(
+  key: string,
+  value: unknown,
+  nextDepth: number,
+  maxDepth: number,
+  maskPii: boolean,
+  ancestors: WeakSet<object>,
+): unknown {
+  if (isHashedIdentifierKey(key)) {
+    return value;
+  }
+
+  if (isSensitiveKey(key)) {
+    return REDACTION_PLACEHOLDER;
+  }
+
+  if (maskPii && isMsisdnKey(key)) {
+    if (Array.isArray(value)) {
+      return value.map((item) => maskMsisdn(item));
+    }
+    return maskMsisdn(value);
+  }
+
+  if (maskPii && isNationalIdKey(key)) {
+    if (Array.isArray(value)) {
+      return value.map((item) => maskNationalId(item));
+    }
+    return maskNationalId(value);
+  }
+
+  return redactRecursive(value, nextDepth, maxDepth, maskPii, ancestors);
+}
+
+/**
+ * Recursively redact sensitive fields (authorization, cookie, secret, seed,
+ * privateKey, pin, otp, token, etc.) up to `maxDepth` (default 5), mask
+ * MSISDNs and national IDs unless explicitly hashed, and safely break circular
+ * references on objects and Error instances.
+ */
+export function redactLogPayload<T = unknown>(
+  value: T,
+  options: RedactSerializerOptions = {},
+): unknown {
+  const maxDepth =
+    typeof options.maxDepth === "number" && options.maxDepth >= 0
+      ? options.maxDepth
+      : REDACTION_MAX_DEPTH;
+  const maskPii = options.maskPii ?? true;
+  return redactRecursive(value, 0, maxDepth, maskPii, new WeakSet<object>());
+}
+
+/**
+ * Creates a reusable redacting serializer function suitable for Pino
+ * `serializers` or Winston custom log transforms.
+ */
+export function createRedactingSerializer(
+  options: RedactSerializerOptions = {},
+): (value: unknown) => unknown {
+  return (value: unknown) => redactLogPayload(value, options);
+}
+
+/**
+ * Generates Pino `redact.paths` expressions for all core sensitive keys up to
+ * the configured nesting depth (default 5).
+ */
+export function createPinoRedactionPaths(
+  maxDepth: number = REDACTION_MAX_DEPTH,
+): string[] {
+  const paths: string[] = [];
+  for (const key of SENSITIVE_LOG_KEYS) {
+    paths.push(key);
+    for (let depth = 1; depth <= maxDepth; depth++) {
+      const wildcard = Array.from({ length: depth }, () => "*").join(".");
+      paths.push(`${wildcard}.${key}`);
+    }
+  }
+  return paths;
+}
+
+/**
+ * Returns Pino-compatible redaction options (`redact` + `serializers`) so Pino
+ * logger instances automatically enforce the same depth-5 secret redaction,
+ * PII masking, and circular-safe error serialization.
+ */
+export function createPinoRedactionConfig(
+  options: RedactSerializerOptions = {},
+): {
+  redact: { paths: string[]; censor: string };
+  serializers: {
+    req: (value: unknown) => unknown;
+    res: (value: unknown) => unknown;
+    err: (value: unknown) => unknown;
+    payload: (value: unknown) => unknown;
+  };
+} {
+  const serializer = createRedactingSerializer(options);
+  const maxDepth = options.maxDepth ?? REDACTION_MAX_DEPTH;
+  return {
+    redact: {
+      paths: createPinoRedactionPaths(maxDepth),
+      censor: REDACTION_PLACEHOLDER,
+    },
+    serializers: {
+      req: serializer,
+      res: serializer,
+      err: serializer,
+      payload: serializer,
+    },
+  };
+}
 
 type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -91,47 +523,103 @@ function tryParseJsonObject(value: string): JsonRecord | null {
 }
 
 function serializeError(
-  error: Error & { code?: string | number; [key: string]: unknown },
-): JsonRecord {
-  const result: JsonRecord = {
-    name: error.name,
-    message: error.message,
-    stack: error.stack,
-    code: error.code !== undefined ? String(error.code) : undefined,
-  };
-  // Copy all enumerable own properties so that extra fields attached to the
-  // Error (e.g. statusCode, details, token) are preserved for redaction.
-  for (const key of Object.keys(error)) {
-    if (!(key in result)) {
-      result[key] = error[key];
-    }
+  error: Error & {
+    code?: string | number;
+    cause?: unknown;
+    [key: string]: unknown;
+  },
+  ancestors: WeakSet<object> = new WeakSet<object>(),
+  depth = 0,
+): JsonRecord | string {
+  if (ancestors.has(error)) {
+    return CIRCULAR_PLACEHOLDER;
   }
-  return result;
+  if (depth > REDACTION_MAX_DEPTH) {
+    return MAX_DEPTH_PLACEHOLDER;
+  }
+
+  ancestors.add(error);
+  try {
+    const result: JsonRecord = {
+      name: error.name,
+      message: error.message,
+      stack: error.stack,
+      code: error.code !== undefined ? String(error.code) : undefined,
+    };
+    if (error.cause !== undefined) {
+      result.cause = serializeUnknown(error.cause, ancestors, depth + 1);
+    }
+    // Copy all enumerable own properties so that extra fields attached to the
+    // Error (e.g. statusCode, details, token) are preserved for redaction.
+    for (const key of Object.keys(error)) {
+      if (!(key in result)) {
+        result[key] = serializeUnknown(error[key], ancestors, depth + 1);
+      }
+    }
+    return result;
+  } finally {
+    ancestors.delete(error);
+  }
 }
 
-function serializeUnknown(value: unknown): unknown {
-  if (value instanceof Error) {
-    return serializeError(
-      value as Error & { code?: string | number; [key: string]: unknown },
-    );
-  }
-
-  if (Array.isArray(value)) {
-    return value.map((item) => serializeUnknown(item));
-  }
-
-  if (isRecord(value)) {
-    return Object.entries(value).reduce<JsonRecord>((acc, [key, entry]) => {
-      acc[key] = serializeUnknown(entry);
-      return acc;
-    }, {});
+function serializeUnknown(
+  value: unknown,
+  ancestors: WeakSet<object> = new WeakSet<object>(),
+  depth = 0,
+): unknown {
+  if (value === null || value === undefined) {
+    return value;
   }
 
   if (typeof value === "bigint") {
     return value.toString();
   }
 
-  return value;
+  if (typeof value !== "object") {
+    return value;
+  }
+
+  if (ancestors.has(value)) {
+    return CIRCULAR_PLACEHOLDER;
+  }
+
+  if (depth > REDACTION_MAX_DEPTH) {
+    return MAX_DEPTH_PLACEHOLDER;
+  }
+
+  if (value instanceof Error) {
+    return serializeError(
+      value as Error & {
+        code?: string | number;
+        cause?: unknown;
+        [key: string]: unknown;
+      },
+      ancestors,
+      depth,
+    );
+  }
+
+  ancestors.add(value);
+  try {
+    if (value instanceof Date) {
+      return value.toISOString();
+    }
+
+    if (Array.isArray(value)) {
+      return value.map((item) => serializeUnknown(item, ancestors, depth + 1));
+    }
+
+    if (isRecord(value)) {
+      return Object.entries(value).reduce<JsonRecord>((acc, [key, entry]) => {
+        acc[key] = serializeUnknown(entry, ancestors, depth + 1);
+        return acc;
+      }, {});
+    }
+
+    return value;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 function toMessage(args: unknown[]): string {
@@ -487,8 +975,12 @@ function writeLogMirror(output: string): void {
 
 function writeEntry(level: LogLevel, args: unknown[]): void {
   const entry = buildStructuredLogEntry(level, args);
-  // Redact sensitive fields before serialising — covers every log call site.
-  const safeEntry = redact(entry) as typeof entry;
+  // Redact sensitive fields and mask PII before serialising — covers every log call site.
+  const safeEntry = redactLogPayload(entry, {
+    level,
+    maxDepth: REDACTION_MAX_DEPTH,
+    maskPii: true,
+  }) as typeof entry;
   const line = JSON.stringify(safeEntry);
   const output = `${line}\n`;
 

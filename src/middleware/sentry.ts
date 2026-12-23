@@ -1,5 +1,22 @@
 import * as Sentry from "@sentry/node";
 import { Request, Response, NextFunction } from "express";
+import { scrubInlineString } from "../services/structuredLogger";
+import type { RequestWithCorrelationId } from "./correlationId";
+
+/** A bare 32+ char hex string, as a raw API key, HMAC secret or private key would appear inline. Scoped to Sentry only — not applied to general application logs. */
+const INLINE_HEX_SECRET_PATTERN = /\b[0-9a-fA-F]{32,}\b/g;
+
+/**
+ * Masks Stellar secret seeds and bearer tokens (via the shared
+ * `scrubInlineString` helper) plus bare hex secrets, in free text that may
+ * reach Sentry outside any structured field — exception messages, stack
+ * frame context lines, and breadcrumb messages.
+ */
+const scrubInlineSecretsForSentry = (text: string): string =>
+  scrubInlineString(text, false).replace(
+    INLINE_HEX_SECRET_PATTERN,
+    "[REDACTED]",
+  );
 
 /**
  * PII Scrubbing logic
@@ -51,13 +68,22 @@ export const sentryBreadcrumbMiddleware = (
   next: NextFunction,
 ) => {
   const scope = Sentry.getCurrentScope();
+  const correlationId = (req as RequestWithCorrelationId).correlationId;
 
   scope.setContext("request_info", {
     method: req.method,
     url: req.url,
+    route: req.path,
     params: scrubSensitiveData(req.params),
     query: scrubSensitiveData(req.query),
+    ...(correlationId ? { correlationId } : {}),
   });
+
+  // Preserved for debugging (#2683): correlation ID ties a Sentry event
+  // back to the request's structured logs and traces.
+  if (correlationId) {
+    scope.setTag("correlation_id", correlationId);
+  }
 
   Sentry.addBreadcrumb({
     category: "auth",
@@ -117,6 +143,21 @@ export const initSentry = (dsn: string, release?: string) => {
         event.request.headers = scrubHeaders(
           event.request.headers as Record<string, unknown>,
         ) as typeof event.request.headers;
+      }
+      // Stellar secret seeds and hex secrets can appear inline in a thrown
+      // error's message rather than in a structured field — e.g. an SDK
+      // error that echoes back the value it rejected (#2683). Stack frames
+      // (filename/function/line) are left untouched for debugging.
+      if (event.message) {
+        event.message = scrubInlineSecretsForSentry(event.message);
+      }
+      if (event.exception?.values) {
+        event.exception.values = event.exception.values.map((value) => ({
+          ...value,
+          value: value.value
+            ? scrubInlineSecretsForSentry(value.value)
+            : value.value,
+        }));
       }
       return event;
     },

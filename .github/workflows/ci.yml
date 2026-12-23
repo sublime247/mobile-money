@@ -29,6 +29,9 @@ jobs:
       - name: Check environment example drift
         run: npx tsx scripts/checkEnvDrift.ts
 
+      - name: Validate Casbin RBAC policy and route references
+        run: npx tsx src/config/casbinPolicyValidator.ts
+
       - name: Check OpenAPI Specification Drift
         run: npm run openapi:check
 

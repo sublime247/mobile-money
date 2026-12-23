@@ -28,8 +28,8 @@ pub const MAX_HOP_SLIPPAGE_BPS: u32 = 100;
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[repr(u32)]
 pub enum SwapError {
-    /// The current ledger sequence has reached or passed `deadline`.
-    DeadlineExceeded = 1,
+    /// The current ledger timestamp has passed `deadline`.
+    DeadlineExpired = 1,
     /// `deadline` was not set (zero), which would always be in the past.
     InvalidDeadline = 2,
     /// The swap path contains no hops.
@@ -41,6 +41,9 @@ pub enum SwapError {
     /// enforced minimum output.
     SlippageExceeded = 5,
 }
+
+/// Alias for [`SwapError`] matching contract error conventions.
+pub type Error = SwapError;
 
 #[contracttype]
 #[derive(Clone)]
@@ -64,8 +67,8 @@ pub struct SwapParams {
     pub min_amount_out: i128,
     /// Recipient of the final output token
     pub recipient: Address,
-    /// Deadline ledger sequence — transaction reverts if current >= deadline
-    pub deadline: u32,
+    /// Deadline ledger timestamp (seconds) — reverts if ledger.timestamp() > deadline
+    pub deadline: u64,
 }
 
 /// Emitted once a swap has settled: who funded it, what was swapped and how
@@ -112,8 +115,8 @@ impl SwapRouter {
         if params.deadline == 0 {
             return Err(SwapError::InvalidDeadline);
         }
-        if env.ledger().sequence() >= params.deadline {
-            return Err(SwapError::DeadlineExceeded);
+        if env.ledger().timestamp() > params.deadline {
+            return Err(SwapError::DeadlineExpired);
         }
 
         if params.path.is_empty() {

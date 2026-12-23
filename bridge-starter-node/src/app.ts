@@ -57,6 +57,10 @@ app.get("/", (_req: Request, res: Response) => {
 
 app.use("/api", webhookRoutes);
 
-app.listen(config.port, () => {
-  logger.info({ port: config.port }, "Server started");
-});
+if (require.main === module) {
+  app.listen(config.port, () => {
+    logger.info({ port: config.port }, "Server started");
+  });
+}
+
+export default app;

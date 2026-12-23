@@ -42,6 +42,16 @@ export interface UploadOptions {
   folder?: "kyc" | "compliance";
 }
 
+/** Validate the file signature instead of trusting a client MIME header. */
+export function hasValidMagicBytes(file: Pick<Express.Multer.File, "buffer">): boolean {
+  const buffer = file.buffer;
+  if (!buffer || buffer.length < 4) return false;
+  const isJpeg = buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  const isPng = buffer.subarray(0, 8).equals(Buffer.from("89504e470d0a1a0a", "hex"));
+  const isPdf = buffer.subarray(0, 5).toString("ascii") === "%PDF-";
+  return isJpeg || isPng || isPdf;
+}
+
 /**
  * Upload file to S3 bucket with automatic HSM signing.
  *
@@ -194,6 +204,13 @@ export const validateFile = (
     originalName.endsWith(ext),
   );
   const hasAllowedMimeType = allowedMimeTypes.includes(file.mimetype);
+
+  if (!hasValidMagicBytes(file)) {
+    return {
+      valid: false,
+      error: "Invalid file signature. Upload a JPEG, PNG, or PDF document.",
+    };
+  }
 
   if (!hasAllowedMimeType && !hasAllowedExtension) {
     return {

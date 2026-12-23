@@ -4,6 +4,8 @@
  * Issue #2336
  */
 
+import { sanctionsSimilarityThresholds } from "../config/compliance";
+
 export interface ScreeningResult {
   name: string;
   matchedEntity?: string;
@@ -12,6 +14,8 @@ export interface ScreeningResult {
   flagged: boolean;
   reason?: string;
 }
+
+export type SanctionsRiskTier = "standard" | "high-risk";
 
 // Built-in reference sample list for OFAC SDN and PEP records
 export const DEFAULT_SANCTIONED_ENTITIES: string[] = [
@@ -92,6 +96,7 @@ export function calculateSimilarity(name1: string, name2: string): number {
 export function screenCustomerName(
   customerName: string,
   sanctionsDatabase: string[] = DEFAULT_SANCTIONED_ENTITIES,
+  riskTier: SanctionsRiskTier = "standard",
 ): ScreeningResult {
   let highestScore = 0.0;
   let closestEntity: string | undefined = undefined;
@@ -116,8 +121,10 @@ export function screenCustomerName(
     };
   }
 
-  // High similarity (>= 0.85) -> Flag for manual compliance analyst review
-  if (highestScore >= 0.85) {
+  // High similarity -> Flag for manual compliance analyst review. The
+  // threshold is configurable per risk tier and remains backward compatible.
+  const threshold = sanctionsSimilarityThresholds[riskTier === "high-risk" ? "highRisk" : "standard"];
+  if (highestScore >= threshold) {
     return {
       name: customerName,
       matchedEntity: closestEntity,

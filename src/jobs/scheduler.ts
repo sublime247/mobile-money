@@ -209,6 +209,19 @@ const JOBS: JobConfig[] = [
       return runMonthlyReconciliationReportJob();
     },
   },
+  {
+    name: "monthly-customer-statements",
+    // 1st of every month at 01:00 UTC (#2634)
+    schedule: process.env.MONTHLY_STATEMENT_CRON || "0 1 1 * *",
+    handler: async () => {
+      const { runMonthlyCustomerStatementJob } =
+        await import("./monthlyReconciliationReportJob.js");
+      return runMonthlyCustomerStatementJob({
+        outputDir: process.env.MONTHLY_STATEMENTS_DIR,
+        sendEmails: process.env.MONTHLY_STATEMENTS_SEND_EMAILS === "true",
+      });
+    },
+  },
   ...(INDEX_REINDEX_JOB_ENABLED
     ? [
         {

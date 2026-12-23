@@ -36,7 +36,10 @@
     "ORANGE_SN_INSUFFICIENT_FUNDS": "Insufficient Orange Money Senegal (XOF) balance for this transaction.",
     "ORANGE_SN_OTP_EXPIRED": "Your Orange Money Senegal OTP code has expired. Generate a new code via #144#391#.",
     "ORANGE_SN_LIMIT_EXCEEDED": "Orange Money Senegal transaction limit exceeded for your account tier.",
-    "DEFAULT": "An error occurred"
+    "DEFAULT": "An error occurred",
+    "PAYMENT_LINK_EXPIRED": "This payment link has expired",
+    "PAYMENT_LINK_ALREADY_USED": "This one-time payment link has already been used",
+    "PAYMENT_LINK_NOT_FOUND": "Payment link not found"
   },
   "checkout": {
     "title": "Mobile Money Checkout",

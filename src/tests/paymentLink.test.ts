@@ -273,6 +273,36 @@ describe("PaymentLinkGenerator", () => {
       expect(response.text).toContain("expired");
     });
 
+    it("should return 410 Gone when processing payment on expired link", async () => {
+      const expiredLink = {
+        id: "link-123",
+        merchantId: "merchant-123",
+        amount: "5000",
+        currency: "XAF",
+        description: "Services link",
+        token: "expiredToken",
+        isOneTime: true,
+        isUsed: false,
+        stellarAddress:
+          "GABCDEF234567ABCDEF234567ABCDEF234567ABCDEF234567ABCDEF2",
+        expiresAt: new Date(Date.now() - 3600 * 1000), // 1 hour ago
+      };
+
+      (mockedPool.query as any).mockResolvedValueOnce({
+        rows: [expiredLink],
+      });
+
+      const response = await request(app)
+        .post("/pay/expiredToken/process")
+        .send({
+          phoneNumber: "+237677777777",
+          provider: "mtn",
+        });
+
+      expect(response.status).toBe(410);
+      expect(response.body.error).toContain("expired");
+    });
+
     it("should render error page when one-time link has already been used", async () => {
       const usedLink = {
         id: "link-123",
@@ -300,7 +330,7 @@ describe("PaymentLinkGenerator", () => {
   });
 
   describe("POST /pay/:token/process", () => {
-    it("should initiate transaction deposit successfully and mark link as used", async () => {
+    it("should initiate transaction deposit successfully and mark link as used atomically", async () => {
       const mockLink = {
         id: "link-123",
         merchantId: "merchant-123",
@@ -341,9 +371,9 @@ describe("PaymentLinkGenerator", () => {
         rows: [mockTx],
       });
 
-      // 4. pool.query inside markAsUsed
+      // 4. pool.query inside markAsUsedIfAvailable (atomic UPDATE)
       (mockedPool.query as any).mockResolvedValueOnce({
-        rows: [],
+        rows: [{ id: "link-123" }],
       });
 
       const response = await request(app).post("/pay/token3000/process").send({
@@ -355,6 +385,90 @@ describe("PaymentLinkGenerator", () => {
       expect(response.body.redirectUrl).toBeDefined();
       expect(response.body.redirectUrl).toContain("/pay/result/success");
       expect(response.body.redirectUrl).toContain("transactionId=tx-123");
+    });
+
+    it("should return 409 Conflict when one-time link already used (atomic check)", async () => {
+      const mockLink = {
+        id: "link-123",
+        merchantId: "merchant-123",
+        amount: "3000",
+        currency: "XAF",
+        description: "Payment token test",
+        token: "token3000",
+        isOneTime: true,
+        isUsed: false,
+        stellarAddress:
+          "GABCDEF234567ABCDEF234567ABCDEF234567ABCDEF234567ABCDEF2",
+        expiresAt: null,
+      };
+
+      // 1. pool.query inside findByToken
+      (mockedPool.query as any).mockResolvedValueOnce({
+        rows: [mockLink],
+      });
+
+      // 2. pool.query inside markAsUsedIfAvailable (atomic UPDATE returns no rows - already used)
+      (mockedPool.query as any).mockResolvedValueOnce({
+        rows: [],
+      });
+
+      const response = await request(app).post("/pay/token3000/process").send({
+        phoneNumber: "+237677777777",
+        provider: "mtn",
+      });
+
+      expect(response.status).toBe(409);
+      expect(response.body.error).toContain("already been used");
+    });
+
+    it("should allow multiple payments on reusable links", async () => {
+      const mockLink = {
+        id: "link-123",
+        merchantId: "merchant-123",
+        amount: "3000",
+        currency: "XAF",
+        description: "Payment token test",
+        token: "token3000",
+        isOneTime: false,
+        isUsed: false,
+        stellarAddress:
+          "GABCDEF234567ABCDEF234567ABCDEF234567ABCDEF234567ABCDEF2",
+        expiresAt: null,
+      };
+
+      // 1. pool.query inside findByToken
+      (mockedPool.query as any).mockResolvedValueOnce({
+        rows: [mockLink],
+      });
+
+      // 2. pool.query inside generateReferenceNumber
+      (mockedPool.query as any).mockResolvedValueOnce({
+        rows: [],
+      });
+
+      // 3. pool.query inside transactionModel.create
+      const mockTx = {
+        id: "tx-123",
+        reference_number: "REF-3000",
+        amount: "3000",
+        phone_number: "+237677777777",
+        provider: "mtn",
+        stellar_address:
+          "GABCDEF234567ABCDEF234567ABCDEF234567ABCDEF234567ABCDEF2",
+        status: "pending",
+        created_at: new Date(),
+      };
+      (mockedPool.query as any).mockResolvedValueOnce({
+        rows: [mockTx],
+      });
+
+      const response = await request(app).post("/pay/token3000/process").send({
+        phoneNumber: "+237677777777",
+        provider: "mtn",
+      });
+
+      expect(response.status).toBe(200);
+      expect(response.body.redirectUrl).toBeDefined();
     });
   });
 });

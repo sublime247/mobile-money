@@ -23,6 +23,7 @@
 import v8 from "v8";
 import fs from "fs";
 import path from "path";
+import { requestHeapSnapshot, UnauthorizedHeapSnapshotError } from "../src/monitoring/runtimeHealth";
 
 declare const gc: (() => void) | undefined;
 
@@ -89,7 +90,37 @@ async function simulateBatchPayout(batchSize: number): Promise<void> {
   );
 }
 
+/**
+ * On-demand single-snapshot mode (#2685), for pulling a heap snapshot from
+ * a running process without the full before/after/gc batch simulation.
+ * Gated by ADMIN_API_KEY, same as every other admin-only surface in this
+ * codebase:
+ *
+ *   ADMIN_API_KEY=<key> node -r tsx/cjs scripts/profileMemory.ts --admin-snapshot --token=<key>
+ */
+async function runAdminSnapshotMode(): Promise<void> {
+  const tokenArg = process.argv.find((arg) => arg.startsWith("--token="));
+  const providedApiKey = tokenArg?.slice("--token=".length) ?? process.env.ADMIN_SNAPSHOT_TOKEN;
+
+  try {
+    const snapshotPath = requestHeapSnapshot(providedApiKey, SNAPSHOT_DIR);
+    console.log(`[profileMemory] Admin heap snapshot written: ${snapshotPath}`);
+  } catch (err) {
+    if (err instanceof UnauthorizedHeapSnapshotError) {
+      console.error(`[profileMemory] ${err.message}`);
+      process.exitCode = 1;
+      return;
+    }
+    throw err;
+  }
+}
+
 async function main(): Promise<void> {
+  if (process.argv.includes("--admin-snapshot")) {
+    await runAdminSnapshotMode();
+    return;
+  }
+
   console.log(`[profileMemory] Starting — batch size: ${BATCH_SIZE}`);
   console.log(`[profileMemory] Initial memory: ${memUsageMb()}`);
 

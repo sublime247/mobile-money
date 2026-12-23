@@ -62,6 +62,16 @@ pub struct HtlcState {
 
 const HTLC: &str = "HTLC";
 
+// ── TTL constants ─────────────────────────────────────────────────────────────
+//
+// Every entry point bumps instance TTL so active HTLC entries never expire
+// prematurely into Soroban archival storage.
+//
+// MIN_TTL_THRESHOLD : extend is a no-op when remaining TTL already exceeds this.
+// TARGET_TTL        : ledger count we restore the TTL to on each interaction.
+const MIN_TTL_THRESHOLD: u32 = 1_000;
+const TARGET_TTL: u32 = 10_000;
+
 #[contract]
 pub struct HtlcContract;
 
@@ -247,7 +257,7 @@ impl HtlcContract {
             .instance()
             .get(&HTLC)
             .expect("not initialised");
-        env.storage().instance().extend_ttl(1000, 10000);
+        env.storage().instance().extend_ttl(MIN_TTL_THRESHOLD, TARGET_TTL);
         state
     }
 }

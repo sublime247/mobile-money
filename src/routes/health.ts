@@ -7,10 +7,35 @@ import {
   pool,
 } from "../config/database";
 import { redisClient } from "../config/redis";
+import { ADMIN_API_KEY } from "../config/env";
 import { getReplicationLagReport } from "../services/databaseHealth";
 import { checkMobileMoneyHealth } from "../services/mobilemoney/providers/healthCheck";
+import { HealthController } from "../controllers/healthController";
 
 const router = Router();
+
+/**
+ * Strips credentials from connection-string-shaped substrings
+ * (`scheme://user:pass@host`) so a dependency's raw error message can't
+ * leak a DB/Redis/Horizon URL's embedded password into the response body.
+ */
+export function redactConnectionStrings(message: string): string {
+  return message.replace(/(\w+:\/\/)[^\s/@]+:[^\s/@]+@/g, "$1***:***@");
+}
+
+/**
+ * Guards /health/deep with the same admin API key `requireAuth` falls back
+ * to (`ADMIN_API_KEY`), without importing that module's full OAuth/SEP-10
+ * dependency graph into this deliberately lightweight route file.
+ */
+function requireDeepHealthAuth(req: Request, res: Response, next: () => void): void {
+  const apiKey = req.headers["x-api-key"];
+  if (!ADMIN_API_KEY || apiKey !== ADMIN_API_KEY) {
+    res.status(401).json({ status: "error", error: "Unauthorized" });
+    return;
+  }
+  next();
+}
 
 interface ComponentStatus {
   status: "up" | "down";
@@ -49,7 +74,9 @@ async function checkDatabase(): Promise<ComponentStatus> {
     return {
       status: "down",
       latencyMs: Date.now() - start,
-      error: error instanceof Error ? error.message : "Connection failed",
+      error: redactConnectionStrings(
+        error instanceof Error ? error.message : "Connection failed",
+      ),
     };
   }
 }
@@ -72,7 +99,9 @@ async function checkRedis(): Promise<ComponentStatus> {
     return {
       status: "down",
       latencyMs: Date.now() - start,
-      error: error instanceof Error ? error.message : "Connection failed",
+      error: redactConnectionStrings(
+        error instanceof Error ? error.message : "Connection failed",
+      ),
     };
   }
 }
@@ -107,7 +136,9 @@ async function checkHorizon(verifySync = false): Promise<ComponentStatus> {
     return {
       status: "down",
       latencyMs: Date.now() - start,
-      error: error instanceof Error ? error.message : "Connection failed",
+      error: redactConnectionStrings(
+        error instanceof Error ? error.message : "Connection failed",
+      ),
     };
   }
 }
@@ -156,9 +187,12 @@ async function readinessProbe(
   }
 }
 
-router.get(["/health/liveness", "/health/live"], (_req: Request, res: Response) => {
-  res.status(200).json({ status: "ok" });
-});
+router.get(
+  ["/health/liveness", "/health/live"],
+  (_req: Request, res: Response) => {
+    res.status(200).json({ status: "ok" });
+  },
+);
 
 /**
  * GET /health/database (#2484)
@@ -175,25 +209,39 @@ router.get("/health/database", async (req: Request, res: Response) => {
   res.status(200).json(report);
 });
 
-router.get(["/health/readiness", "/health/ready"], async (_req: Request, res: Response) => {
-  const [database, redis, horizon] = await Promise.all([
-    readinessProbe(checkDatabase),
-    readinessProbe(checkRedis),
-    readinessProbe(() => checkHorizon(true)),
-  ]);
-  const ready = database.status === "up" && redis.status === "up";
-  // Match deep health's criticality policy and keep accepting queued work
-  // during downstream outages.
-  const components = Object.fromEntries(
-    Object.entries({ database, redis, horizon }).map(([name, component]) => [
-      name,
-      { status: component.status, latencyMs: component.latencyMs },
-    ]),
-  );
-  res
-    .status(ready ? 200 : 503)
-    .json({ status: ready ? "ready" : "unready", components });
+/**
+ * GET /health/audit-partition (#2659)
+ *
+ * Checks if the current month's audit_logs partition exists. Returns HTTP 503
+ * with a degraded status if the partition is missing, alerting operators to
+ * run the partition manager job.
+ */
+router.get("/health/audit-partition", async (req: Request, res: Response) => {
+  await HealthController.getAuditPartitionHealth(req, res);
 });
+
+router.get(
+  ["/health/readiness", "/health/ready"],
+  async (_req: Request, res: Response) => {
+    const [database, redis, horizon] = await Promise.all([
+      readinessProbe(checkDatabase),
+      readinessProbe(checkRedis),
+      readinessProbe(() => checkHorizon(true)),
+    ]);
+    const ready = database.status === "up" && redis.status === "up";
+    // Match deep health's criticality policy and keep accepting queued work
+    // during downstream outages.
+    const components = Object.fromEntries(
+      Object.entries({ database, redis, horizon }).map(([name, component]) => [
+        name,
+        { status: component.status, latencyMs: component.latencyMs },
+      ]),
+    );
+    res
+      .status(ready ? 200 : 503)
+      .json({ status: ready ? "ready" : "unready", components });
+  },
+);
 
 /**
  * GET /health/deep
@@ -207,8 +255,12 @@ router.get(["/health/readiness", "/health/ready"], async (_req: Request, res: Re
  * service can still accept and queue transactions while a downstream
  * provider is degraded. Read replicas are likewise informational: reads
  * fall back to the primary when no replica is usable.
+ *
+ * Requires an `X-API-Key` matching `ADMIN_API_KEY`: this endpoint reports
+ * internal dependency details (latencies, redacted error strings) that
+ * should not be exposed to unauthenticated callers.
  */
-router.get("/health/deep", async (_req: Request, res: Response) => {
+router.get("/health/deep", requireDeepHealthAuth, async (_req: Request, res: Response) => {
   const [database, redis, horizon, providers] = await Promise.all([
     checkDatabase(),
     checkRedis(),

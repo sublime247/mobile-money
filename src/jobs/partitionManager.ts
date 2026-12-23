@@ -36,13 +36,39 @@ export interface PrunedAuditLogPartition {
   dropped: boolean;
 }
 
+export interface PartitionManagerJobOptions {
+  dryRun?: boolean;
+}
+
+function partitionNameFor(date: Date): string {
+  const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+  return `audit_logs_${date.getUTCFullYear()}_${month}`;
+}
+
 /**
  * Creates any missing audit_logs partitions for the current month and the next
  * `monthsAhead` months. Returns the names of the partitions it created.
  */
 export async function ensureAuditLogPartitions(
   monthsAhead: number = AUDIT_LOG_PARTITION_MONTHS_AHEAD,
+  options?: PartitionManagerJobOptions,
 ): Promise<string[]> {
+  if (options?.dryRun) {
+    const now = new Date();
+    const partitions: string[] = [];
+    for (let i = 0; i <= monthsAhead; i++) {
+      const month = new Date(
+        Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + i, 1),
+      );
+      partitions.push(partitionNameFor(month));
+    }
+    logger.info(
+      { partitions, dryRun: true },
+      "[PartitionManager] Dry-run: partitions that would be created",
+    );
+    return partitions;
+  }
+
   const result = await pool.query<{ partition: string }>(
     "SELECT ensure_audit_logs_partitions($1) AS partition",
     [monthsAhead],
@@ -59,6 +85,25 @@ export async function countDefaultPartitionRows(): Promise<number> {
     "SELECT count(*)::text AS count FROM audit_logs_legacy",
   );
   return parseInt(result.rows[0]?.count ?? "0", 10);
+}
+
+/**
+ * Checks if the current month's partition exists for audit_logs.
+ * Returns true if the partition exists, false otherwise.
+ */
+export async function hasCurrentMonthPartition(): Promise<boolean> {
+  const now = new Date();
+  const currentPartitionName = partitionNameFor(now);
+  const result = await pool.query<{ exists: boolean }>(
+    `SELECT EXISTS (
+       SELECT 1 FROM pg_class c
+       JOIN pg_namespace n ON n.oid = c.relnamespace
+       WHERE c.relname = $1
+         AND n.nspname = current_schema()
+     ) AS exists`,
+    [currentPartitionName],
+  );
+  return result.rows[0]?.exists ?? false;
 }
 
 function quoteIdentifier(identifier: string): string {
@@ -141,18 +186,24 @@ export async function pruneAuditLogPartitions(
   return pruned;
 }
 
-export async function runPartitionManagerJob(): Promise<void> {
+export async function runPartitionManagerJob(
+  options?: PartitionManagerJobOptions,
+): Promise<void> {
   logger.info(
     {
       monthsAhead: AUDIT_LOG_PARTITION_MONTHS_AHEAD,
       retentionMonths: AUDIT_LOG_PARTITION_RETENTION_MONTHS,
       archiveBeforeDrop: AUDIT_LOG_PARTITION_ARCHIVE_BEFORE_DROP,
+      dryRun: options?.dryRun ?? false,
     },
     "[PartitionManager] Ensuring audit_logs partitions",
   );
 
   try {
-    const created = await ensureAuditLogPartitions();
+    const created = await ensureAuditLogPartitions(
+      AUDIT_LOG_PARTITION_MONTHS_AHEAD,
+      options,
+    );
     if (created.length > 0) {
       logger.info(
         { created },
@@ -172,37 +223,43 @@ export async function runPartitionManagerJob(): Promise<void> {
     return;
   }
 
-  try {
-    const pruned = await pruneAuditLogPartitions();
-    if (pruned.length > 0) {
-      logger.info(
-        { pruned: pruned.map((p) => p.partition) },
-        "[PartitionManager] Pruned old audit_logs partitions",
+  if (!options?.dryRun) {
+    try {
+      const pruned = await pruneAuditLogPartitions(
+        AUDIT_LOG_PARTITION_RETENTION_MONTHS,
+      );
+      if (pruned.length > 0) {
+        logger.info(
+          { pruned: pruned.map((p) => p.partition) },
+          "[PartitionManager] Pruned old audit_logs partitions",
+        );
+      }
+    } catch (error) {
+      logger.error(
+        { error },
+        "[PartitionManager] Failed to prune old audit_logs partitions",
       );
     }
-  } catch (error) {
-    logger.error(
-      { error },
-      "[PartitionManager] Failed to prune old audit_logs partitions",
-    );
-  }
 
-  try {
-    const defaultRows = await countDefaultPartitionRows();
-    if (defaultRows > 0) {
-      logger.warn(
-        { defaultRows },
-        "[PartitionManager] audit_logs DEFAULT partition (audit_logs_legacy) holds rows " +
-          "outside every monthly range — these rows will not benefit from partition pruning. " +
-          "Run 20261020_migrate_audit_logs_to_monthly_partitions to relocate them.",
+    try {
+      const defaultRows = await countDefaultPartitionRows();
+      if (defaultRows > 0) {
+        logger.warn(
+          { defaultRows },
+          "[PartitionManager] audit_logs DEFAULT partition (audit_logs_legacy) holds rows " +
+            "outside every monthly range — these rows will not benefit from partition pruning. " +
+            "Run 20261020_migrate_audit_logs_to_monthly_partitions to relocate them.",
+        );
+      } else {
+        logger.debug(
+          "[PartitionManager] audit_logs DEFAULT partition is empty — all clear",
+        );
+      }
+    } catch (error) {
+      logger.error(
+        { error },
+        "[PartitionManager] Failed to inspect audit_logs DEFAULT partition",
       );
-    } else {
-      logger.debug("[PartitionManager] audit_logs DEFAULT partition is empty — all clear");
     }
-  } catch (error) {
-    logger.error(
-      { error },
-      "[PartitionManager] Failed to inspect audit_logs DEFAULT partition",
-    );
   }
 }

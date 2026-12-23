@@ -800,13 +800,20 @@ export async function getPoolClient() {
  * back to the primary when no replica is configured or reachable.
  *
  * Multiple replica URLs can be provided as a comma-separated list in either
- * DATABASE_READ_URL (preferred name, #2378) or the legacy READ_REPLICA_URL.
- * DATABASE_READ_URL takes precedence when both are set. The pool
- * load-balances across all replicas via round-robin.
+ * DATABASE_READ_URL (preferred name, #2378), READ_REPLICA_DATABASE_URL, or the
+ * legacy READ_REPLICA_URL. DATABASE_READ_URL takes precedence when multiple are set.
+ * The pool load-balances across all replicas via round-robin.
  */
 const replicaUrls: string[] =
-  process.env.DATABASE_READ_URL || process.env.READ_REPLICA_URL
-    ? (process.env.DATABASE_READ_URL || process.env.READ_REPLICA_URL || "")
+  process.env.DATABASE_READ_URL ||
+  process.env.READ_REPLICA_URL ||
+  process.env.READ_REPLICA_DATABASE_URL
+    ? (
+        process.env.DATABASE_READ_URL ||
+        process.env.READ_REPLICA_URL ||
+        process.env.READ_REPLICA_DATABASE_URL ||
+        ""
+      )
         .split(",")
         .map((url) => url.trim())
         .filter(Boolean)

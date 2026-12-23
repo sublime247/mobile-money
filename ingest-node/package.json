@@ -7,7 +7,7 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "tsx src/index.ts",
-    "test": "tsx --test src/backpressure.test.ts"
+    "test": "tsx --test src/backpressure.test.ts tests/**/*.test.ts"
   },
   "dependencies": {
     "fastify": "^4.28.1",

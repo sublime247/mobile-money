@@ -13,6 +13,7 @@ import {
 import { queryRead } from "../../config/database";
 import { currencyService, SUPPORTED_CURRENCIES } from "../currency";
 import { getEffectiveDailyLimit } from "../../compliance/riskTier";
+import logger from "../../utils/logger";
 
 const KYC_VOLUME_LIMITS_USD: Record<
   KYCLevel,
@@ -52,8 +53,17 @@ export class TransactionLimitService {
   ) {}
 
   /**
-   * Check transaction limits including regional provider-specific limits
-   * Regional limits take precedence over KYC-based limits when applicable
+   * Check transaction limits including regional provider-specific limits.
+   * Regional limits take precedence over KYC-based limits when applicable.
+   *
+   * When a regional limit is active the 24 h volume is tracked atomically in
+   * Redis (INCRBY + EXPIREAT via Lua), so concurrent requests cannot both slip
+   * through the daily cap.  The counter is pre-incremented on approval; callers
+   * MUST call `rollbackRegionalVolume` if the transfer subsequently fails.
+   *
+   * Error codes on rejection:
+   *   "min_limit_not_met"    — amount < per-tx minimum or > per-tx maximum
+   *   "daily_limit_exceeded" — 24 h rolling cap would be breached
    */
   async checkTransactionLimitWithRegional(
     userId: string,
@@ -63,7 +73,7 @@ export class TransactionLimitService {
     regionCode?: string,
     currency = "USD",
   ): Promise<LimitCheckResult> {
-    // Validate per-transaction amount limits first
+    // ── Static size guard (global floor/ceiling, independent of corridor) ──
     if (transactionAmount < MIN_TRANSACTION_AMOUNT) {
       return {
         allowed: false,
@@ -86,15 +96,7 @@ export class TransactionLimitService {
       };
     }
 
-    // Check for regional provider limits first
-    const regionalCheck =
-      await regionalProviderLimitService.checkRegionalLimits(
-        providerName,
-        countryCode,
-        regionCode,
-      );
-
-    // Get user's KYC level
+    // ── KYC USD volume caps (always applied, regardless of corridor) ────────
     const kycLevel = await this.kycService.getUserKYCLevel(userId);
     const volumeLimitCheck = await this.checkKycVolumeCaps(
       userId,
@@ -104,87 +106,136 @@ export class TransactionLimitService {
     );
     if (volumeLimitCheck) return volumeLimitCheck;
 
-    // Determine which limits to use (regional takes precedence)
-    let dailyLimit: number;
-    let perTransactionLimit: number;
-    let limitSource: string;
+    // ── Atomic regional corridor check ─────────────────────────────────────
+    // checkAndRecordVolume loads the corridor config, validates per-tx min/max,
+    // then atomically increments the Redis 24 h counter and compares against
+    // the daily cap — all in a single Lua round-trip.
+    const atomicResult = await regionalProviderLimitService.checkAndRecordVolume(
+      userId,
+      transactionAmount,
+      providerName,
+      currency,
+      countryCode,
+      regionCode,
+    );
 
-    if (regionalCheck.hasRegionalLimit) {
-      dailyLimit = regionalCheck.dailyLimit;
-      perTransactionLimit = regionalCheck.perTransactionLimit;
-      limitSource = `regional (${regionalCheck.regionalLimit?.country_code || regionalCheck.regionalLimit?.region_code})`;
-    } else {
-      dailyLimit = TRANSACTION_LIMITS[kycLevel];
-      perTransactionLimit = MAX_TRANSACTION_AMOUNT;
-      limitSource = `KYC-based (${kycLevel})`;
-    }
+    if (!atomicResult.allowed) {
+      const isMicroAmount = atomicResult.code === "min_limit_not_met";
+      logger.warn(
+        {
+          userId,
+          provider: providerName,
+          currency,
+          amount: transactionAmount,
+          code: atomicResult.code,
+        },
+        "[transaction-limit] Regional corridor limit rejected transaction",
+      );
 
-    // Check per-transaction limit
-    if (transactionAmount > perTransactionLimit) {
       return {
         allowed: false,
         kycLevel,
-        dailyLimit,
-        currentDailyTotal: 0,
-        remainingLimit: 0,
-        message: `Transaction exceeds ${limitSource} per-transaction limit of ${perTransactionLimit} XAF. Attempted: ${transactionAmount} XAF.`,
-        upgradeAvailable:
-          !regionalCheck.hasRegionalLimit && kycLevel !== KYCLevel.Full,
+        dailyLimit: Number(atomicResult.dailyCapMinor),
+        currentDailyTotal: Number(atomicResult.currentVolumeMinor),
+        remainingLimit: Math.max(
+          0,
+          Number(atomicResult.dailyCapMinor) - Number(atomicResult.currentVolumeMinor),
+        ),
+        message: atomicResult.reason ?? (
+          isMicroAmount
+            ? `Amount ${transactionAmount} ${currency} does not meet the minimum transfer size for ${providerName.toUpperCase()}.`
+            : `Daily transfer limit exceeded for ${providerName.toUpperCase()} ${currency} corridor.`
+        ),
+        // Per-tx size errors are not fixable by upgrading KYC.
+        upgradeAvailable: !isMicroAmount,
       };
     }
 
-    // Calculate 24-hour window start time
-    const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    // No regional limit configured — fall back to KYC-based DB rolling total.
+    if (!atomicResult.dailyCapMinor) {
+      const regionalCheck = await regionalProviderLimitService.checkRegionalLimits(
+        providerName,
+        countryCode,
+        regionCode,
+      );
 
-    // Query recent transactions
-    const recentTransactions =
-      await this.transactionModel.findCompletedByUserSince(
+      const dailyLimit = regionalCheck.hasRegionalLimit
+        ? regionalCheck.dailyLimit
+        : TRANSACTION_LIMITS[kycLevel];
+      const effectiveDailyLimit = await getEffectiveDailyLimit(userId, dailyLimit);
+      const limitSource = regionalCheck.hasRegionalLimit
+        ? `regional (${regionalCheck.regionalLimit?.country_code ?? regionalCheck.regionalLimit?.region_code})`
+        : `KYC-based (${kycLevel})`;
+
+      const twentyFourHoursAgo = new Date(Date.now() - 24 * 60 * 60 * 1000);
+      const recentTransactions = await this.transactionModel.findCompletedByUserSince(
         userId,
         twentyFourHoursAgo,
       );
+      const currentDailyTotal = recentTransactions.reduce(
+        (sum, tx) => sum + parseFloat(tx.amount),
+        0,
+      );
+      const newTotal = currentDailyTotal + transactionAmount;
+      const remainingLimit = effectiveDailyLimit - currentDailyTotal;
 
-    // Sum transaction amounts
-    const currentDailyTotal = recentTransactions.reduce(
-      (sum, tx) => sum + parseFloat(tx.amount),
-      0,
-    );
-    const effectiveDailyLimit = await getEffectiveDailyLimit(
-      userId,
-      dailyLimit,
-    );
+      if (newTotal > effectiveDailyLimit) {
+        return {
+          allowed: false,
+          kycLevel,
+          dailyLimit: effectiveDailyLimit,
+          currentDailyTotal,
+          remainingLimit,
+          message: this.buildRegionalLimitErrorMessage(
+            kycLevel,
+            effectiveDailyLimit,
+            currentDailyTotal,
+            transactionAmount,
+            limitSource,
+            regionalCheck.hasRegionalLimit,
+          ),
+          upgradeAvailable: !regionalCheck.hasRegionalLimit && kycLevel !== KYCLevel.Full,
+        };
+      }
 
-    // Calculate new total
-    const newTotal = currentDailyTotal + transactionAmount;
-    const remainingLimit = effectiveDailyLimit - currentDailyTotal;
-
-    // Return approval if newTotal ≤ dailyLimit
-    if (newTotal > effectiveDailyLimit) {
       return {
-        allowed: false,
+        allowed: true,
         kycLevel,
         dailyLimit: effectiveDailyLimit,
         currentDailyTotal,
-        remainingLimit,
-        message: this.buildRegionalLimitErrorMessage(
-          kycLevel,
-          effectiveDailyLimit,
-          currentDailyTotal,
-          transactionAmount,
-          limitSource,
-          regionalCheck.hasRegionalLimit,
-        ),
-        upgradeAvailable:
-          !regionalCheck.hasRegionalLimit && kycLevel !== KYCLevel.Full,
+        remainingLimit: effectiveDailyLimit - newTotal,
       };
     }
 
+    // Regional corridor check passed — counter already incremented in Redis.
+    const dailyCapMajor = Number(atomicResult.dailyCapMinor);
+    const usedMajor     = Number(atomicResult.currentVolumeMinor);
     return {
       allowed: true,
       kycLevel,
-      dailyLimit: effectiveDailyLimit,
-      currentDailyTotal,
-      remainingLimit: effectiveDailyLimit - newTotal,
+      dailyLimit: dailyCapMajor,
+      currentDailyTotal: usedMajor,
+      remainingLimit: Math.max(0, dailyCapMajor - usedMajor),
     };
+  }
+
+  /**
+   * Roll back the Redis volume counter for a user/provider/currency when a
+   * transfer that passed `checkTransactionLimitWithRegional` subsequently fails.
+   * Safe to call even when no regional limit is configured (no-op).
+   */
+  async rollbackRegionalVolume(
+    userId: string,
+    amount: number,
+    providerName: string,
+    currency: string,
+  ): Promise<void> {
+    await regionalProviderLimitService.rollbackVolume(
+      userId,
+      amount,
+      providerName,
+      currency,
+    );
   }
 
   private buildRegionalLimitErrorMessage(

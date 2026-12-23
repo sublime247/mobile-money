@@ -102,33 +102,50 @@ function load(env: Record<string, string> = {}) {
 
   // Transaction-status polling: a plain read.
   app.get("/transactions/:id/status", async (_req, res) => {
-    const r = await db.pool.query("SELECT status FROM transactions WHERE id = $1", ["t1"]);
+    const r = await db.pool.query(
+      "SELECT status FROM transactions WHERE id = $1",
+      ["t1"],
+    );
     res.json(r.rows[0]);
   });
   // A GET handler that also writes (e.g. touching last_seen).
   app.get("/transactions/:id/touch", async (_req, res) => {
-    const r = await db.pool.query("UPDATE transactions SET viewed_at = now() WHERE id = $1", ["t1"]);
+    const r = await db.pool.query(
+      "UPDATE transactions SET viewed_at = now() WHERE id = $1",
+      ["t1"],
+    );
     res.json(r.rows[0]);
   });
   // A GET handler that needs a fresh read, opting out explicitly.
   app.get("/transactions/:id/fresh", async (_req, res) => {
-    const r = await db.queryWrite("SELECT status FROM transactions WHERE id = $1", ["t1"]);
+    const r = await db.queryWrite(
+      "SELECT status FROM transactions WHERE id = $1",
+      ["t1"],
+    );
     res.json(r.rows[0]);
   });
   // A GET handler using an explicit transaction on a checked-out client.
   app.get("/transactions/:id/locked", async (_req, res) => {
     const client = await db.pool.connect();
-    const r = await client.query("SELECT status FROM transactions WHERE id = $1 FOR UPDATE");
+    const r = await client.query(
+      "SELECT status FROM transactions WHERE id = $1 FOR UPDATE",
+    );
     client.release();
     res.json(r.rows[0]);
   });
   app.post("/transactions", async (_req, res) => {
     await db.pool.query("INSERT INTO transactions (id) VALUES ($1)", ["t2"]);
-    const r = await db.pool.query("SELECT status FROM transactions WHERE id = $1", ["t2"]);
+    const r = await db.pool.query(
+      "SELECT status FROM transactions WHERE id = $1",
+      ["t2"],
+    );
     res.json(r.rows[0]);
   });
   app.get("/ctx/write", async (req, res) => {
-    const r = await db.queryWithContext(req, "DELETE FROM sessions WHERE expired");
+    const r = await db.queryWithContext(
+      req,
+      "DELETE FROM sessions WHERE expired",
+    );
     res.json(r.rows[0]);
   });
   app.post("/ctx/read", async (req, res) => {
@@ -168,7 +185,9 @@ describe("Read/write split (#2290)", () => {
     const { app } = load();
     await request(app).post("/transactions");
     expect(FakePool.calls.map((c) => c.pool)).toEqual(["primary", "primary"]);
-    expect((await request(app).post("/ctx/read")).body).toEqual({ served_by: "primary" });
+    expect((await request(app).post("/ctx/read")).body).toEqual({
+      served_by: "primary",
+    });
   });
 
   it("never routes checked-out clients or explicit queryWrite reads", async () => {
@@ -194,6 +213,13 @@ describe("Read/write split (#2290)", () => {
     });
   });
 
+  it("configures replica via READ_REPLICA_DATABASE_URL", async () => {
+    const { app } = load({ READ_REPLICA_DATABASE_URL: REPLICA_URL });
+    expect((await request(app).get("/transactions/t1/status")).body).toEqual({
+      served_by: "replica",
+    });
+  });
+
   describe("fallback", () => {
     it("falls back to primary when the replica is unreachable, and evicts it", async () => {
       const { app, db, replica } = load();
@@ -207,7 +233,10 @@ describe("Read/write split (#2290)", () => {
       const connectSpy = jest.spyOn(replica, "connect");
       await request(app).get("/transactions/t1/status");
       expect(connectSpy).not.toHaveBeenCalled();
-      expect(db.getReplicaPoolStatus()[0]).toMatchObject({ healthy: false, enabled: false });
+      expect(db.getReplicaPoolStatus()[0]).toMatchObject({
+        healthy: false,
+        enabled: false,
+      });
     });
 
     it("destroys the client when the connection drops mid-query", async () => {
@@ -242,7 +271,9 @@ describe("Read/write split (#2290)", () => {
 
     it("survives an idle replica client error and takes the replica out of rotation", async () => {
       const { db, replica } = load();
-      expect(() => replica.listeners.error(connError("ECONNRESET"))).not.toThrow();
+      expect(() =>
+        replica.listeners.error(connError("ECONNRESET")),
+      ).not.toThrow();
       expect(db.getReplicaPoolStatus()[0].enabled).toBe(false);
     });
   });
@@ -256,7 +287,11 @@ describe("Read/write split (#2290)", () => {
 
       replica.connectError = null;
       const health = await db.checkReplicaHealth();
-      expect(health[0]).toMatchObject({ healthy: true, enabled: true, lagSeconds: 0 });
+      expect(health[0]).toMatchObject({
+        healthy: true,
+        enabled: true,
+        lagSeconds: 0,
+      });
 
       FakePool.calls = [];
       await request(app).get("/transactions/t1/status");
@@ -264,11 +299,17 @@ describe("Read/write split (#2290)", () => {
     });
 
     it("stops routing to a replica that lags beyond the threshold", async () => {
-      const { app, db, replica } = load({ REPLICA_SYNC_LAG_THRESHOLD_SECONDS: "5" });
+      const { app, db, replica } = load({
+        REPLICA_SYNC_LAG_THRESHOLD_SECONDS: "5",
+      });
       replica.lagSeconds = 30;
 
       const [status] = await db.checkReplicaHealth();
-      expect(status).toMatchObject({ healthy: true, enabled: false, lagSeconds: 30 });
+      expect(status).toMatchObject({
+        healthy: true,
+        enabled: false,
+        lagSeconds: 30,
+      });
       expect((await request(app).get("/transactions/t1/status")).body).toEqual({
         served_by: "primary",
       });

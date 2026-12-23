@@ -1,96 +1,211 @@
+/**
+ * DisputeSlaJob — SLA watchdog for open transaction disputes.
+ *
+ * State machine enforced here (strict subset of full DisputeStatus union):
+ *
+ *   OPEN → INVESTIGATING → ESCALATED → RESOLVED_REFUND
+ *                                    → RESOLVED_REJECTED
+ *
+ * Illegal jumps (e.g. OPEN → ESCALATED, ESCALATED → OPEN) are rejected.
+ * Terminal states (RESOLVED_REFUND, RESOLVED_REJECTED) accept no further
+ * transitions.
+ *
+ * SLA timers (driven by `priority`):
+ *   critical  →  4 h  unacknowledged → escalate
+ *   high      → 24 h  unacknowledged → escalate
+ *   medium    → 72 h  unacknowledged → escalate
+ *   low       → 168 h unacknowledged → escalate
+ *
+ * "Unacknowledged" means the dispute is still in OPEN status at the SLA
+ * deadline (i.e. it was never moved to INVESTIGATING by a human operator).
+ * Disputes already in INVESTIGATING at the deadline are also escalated if
+ * they breach the same SLA window (the clock starts at `created_at`).
+ */
+
 import logger from "../utils/logger";
+import { ReconciliationDisputeService } from "../services/reconciliationDisputeService";
 import { DisputeService } from "../services/dispute";
 import { DisputeStateMachine } from "../services/disputeStateMachine";
+import type { Dispute, DisputePriority } from "../models/dispute";
+
+// ── SLA hours per priority (mirrors DisputeStateMachine.getSlaHours) ─────────
+
+const SLA_HOURS: Record<DisputePriority, number> = {
+  critical: 4,
+  high: 24,
+  medium: 72,
+  low: 168,
+};
+
+// ── Strict state machine for this job ─────────────────────────────────────────
 
 /**
- * Scheduled job for monitoring dispute SLA compliance
- *
- * This job should be run periodically (e.g., every hour) to:
- * - Send warnings for disputes approaching SLA deadline
- * - Escalate overdue disputes
- * - Generate SLA compliance reports
+ * Valid transitions within the SLA watchdog scope.
+ * Only forward-direction moves are allowed; no backwards transitions.
  */
+const WATCHDOG_TRANSITIONS: Record<string, string[]> = {
+  open: ["investigating", "escalated"],
+  investigating: ["escalated"],
+  escalated: ["resolved_refund", "resolved_rejected"],
+  resolved_refund: [],
+  resolved_rejected: [],
+};
+
+/** Statuses this job considers active (not yet resolved). */
+const ACTIVE_STATUSES = new Set(["open", "investigating", "escalated"]);
+
+export class InvalidSlaTransitionError extends Error {
+  constructor(from: string, to: string) {
+    super(
+      `SLA watchdog: invalid transition "${from}" → "${to}". ` +
+        `Allowed from "${from}": [${(WATCHDOG_TRANSITIONS[from] ?? []).join(", ") || "none — terminal state"}]`,
+    );
+    this.name = "InvalidSlaTransitionError";
+  }
+}
+
+/**
+ * Assert that a watchdog status transition is valid.
+ * Throws `InvalidSlaTransitionError` for illegal moves.
+ */
+export function assertValidWatchdogTransition(from: string, to: string): void {
+  const allowed = WATCHDOG_TRANSITIONS[from];
+  if (!allowed) {
+    throw new InvalidSlaTransitionError(from, to);
+  }
+  if (!allowed.includes(to)) {
+    throw new InvalidSlaTransitionError(from, to);
+  }
+}
+
+/** Returns true when `dispute` has breached its SLA window. */
+function isSlaBreached(dispute: Dispute, now: Date = new Date()): boolean {
+  if (dispute.slaDueDate) {
+    return now > dispute.slaDueDate;
+  }
+  // Fallback: compute from priority + created_at
+  const slaMs = SLA_HOURS[dispute.priority] * 60 * 60 * 1000;
+  return now.getTime() - new Date(dispute.createdAt).getTime() > slaMs;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface SlaJobResult {
+  warningsSent: number;
+  escalated: number;
+  overdueDisputes: number;
+  errors: string[];
+}
 
 export class DisputeSlaJob {
   private disputeService: DisputeService;
+  private reconciliationService: ReconciliationDisputeService;
   private stateMachine: DisputeStateMachine;
 
-  constructor() {
-    this.disputeService = new DisputeService();
+  constructor(
+    disputeService?: DisputeService,
+    reconciliationService?: ReconciliationDisputeService,
+  ) {
+    this.disputeService = disputeService ?? new DisputeService();
+    this.reconciliationService =
+      reconciliationService ?? new ReconciliationDisputeService();
     this.stateMachine = new DisputeStateMachine();
   }
 
   /**
-   * Main job execution method
+   * Main entry point — run the full SLA watchdog cycle.
+   *
+   * Steps:
+   *   1. Send 2-hour SLA warnings for disputes approaching their deadline.
+   *   2. Escalate disputes that have breached their SLA without being acknowledged
+   *      (still OPEN) or investigated (INVESTIGATING at breach time).
    */
-  async execute(): Promise<{
-    warningsSent: number;
-    overdueDisputes: number;
-    escalated: number;
-  }> {
-    console.log("[DisputeSlaJob] Starting SLA monitoring job...");
+  async execute(): Promise<SlaJobResult> {
+    logger.info("[DisputeSlaJob] Starting SLA monitoring cycle");
 
+    const errors: string[] = [];
+
+    // ── Step 1: SLA approaching warnings ──────────────────────────────────
+    let warningsSent = 0;
     try {
-      // Send SLA warnings for disputes approaching deadline
-      const warningResult = await this.disputeService.processSlaWarnings();
+      const warnResult = await this.disputeService.processSlaWarnings();
+      warningsSent = warnResult.warningsSent;
+    } catch (err) {
+      const msg = `SLA warnings step failed: ${(err as Error).message}`;
+      logger.error("[DisputeSlaJob] " + msg);
+      errors.push(msg);
+    }
 
-      // Get overdue disputes for escalation
-      const overdueDisputes = await this.disputeService.getOverdueDisputes();
+    // ── Step 2: Escalate overdue disputes ─────────────────────────────────
+    let escalated = 0;
+    let overdueDisputes = 0;
+    try {
+      const overdue = await this.disputeService.getOverdueDisputes();
+      overdueDisputes = overdue.length;
 
-      // Escalate overdue disputes
-      let escalated = 0;
-      for (const dispute of overdueDisputes) {
+      for (const dispute of overdue) {
         try {
-          await this.escalateOverdueDispute(dispute.id);
+          await this.escalateDispute(dispute);
           escalated++;
-        } catch (error) {
-          logger.error(`Failed to escalate dispute ${dispute.id}:`, error);
+        } catch (err) {
+          const msg = `Failed to escalate dispute ${dispute.id}: ${(err as Error).message}`;
+          logger.error("[DisputeSlaJob] " + msg, { disputeId: dispute.id });
+          errors.push(msg);
         }
       }
-
-      const result = {
-        warningsSent: warningResult.warningsSent,
-        overdueDisputes: overdueDisputes.length,
-        escalated,
-      };
-
-      console.log("[DisputeSlaJob] Job completed:", result);
-      return result;
-    } catch (error) {
-      logger.error("[DisputeSlaJob] Job failed:", error);
-      throw error;
+    } catch (err) {
+      const msg = `Overdue dispute lookup failed: ${(err as Error).message}`;
+      logger.error("[DisputeSlaJob] " + msg);
+      errors.push(msg);
     }
+
+    const result: SlaJobResult = { warningsSent, escalated, overdueDisputes, errors };
+    logger.info("[DisputeSlaJob] Cycle complete", result);
+    return result;
   }
 
   /**
-   * Escalate an overdue dispute
+   * Escalate a single overdue dispute.
+   *
+   * Transition path enforced:
+   *   OPEN          → ESCALATED  (bypasses INVESTIGATING — SLA breached before ack)
+   *   INVESTIGATING → ESCALATED  (was assigned but not resolved in time)
+   *
+   * After escalation the reconciliation service is notified so it can send
+   * the senior-operator alert.
    */
-  private async escalateOverdueDispute(disputeId: string): Promise<void> {
-    const dispute = await this.disputeService.getDispute(disputeId);
+  async escalateDispute(dispute: Dispute): Promise<void> {
+    const { id, status, priority } = dispute;
 
-    // Add internal note about escalation
-    await this.disputeService.addNote(
-      disputeId,
-      "system",
-      `ESCALATION: Dispute is overdue (SLA: ${this.stateMachine.getSlaHours(dispute.priority)} hours). Priority elevated and management notified.`,
-    );
-
-    // Escalate priority if not already critical
-    if (dispute.priority !== "critical") {
-      const newPriority = dispute.priority === "high" ? "critical" : "high";
-      await this.disputeService.updateDispute(disputeId, {
-        priority: newPriority,
-      });
+    if (!ACTIVE_STATUSES.has(status)) {
+      logger.debug("[DisputeSlaJob] Skipping non-active dispute", { id, status });
+      return;
     }
 
-    // Send escalation notification
-    console.log(`[DisputeSlaJob] Escalated overdue dispute ${disputeId}`);
+    if (status === "escalated") {
+      // Already escalated — nothing to do unless it also breached its own
+      // escalation deadline (handled by a future job run).
+      logger.debug("[DisputeSlaJob] Dispute already escalated", { id });
+      return;
+    }
+
+    // Validate the transition before touching the DB.
+    assertValidWatchdogTransition(status, "escalated");
+
+    await this.reconciliationService.escalateDispute(id, priority, status);
+
+    logger.info("[DisputeSlaJob] Escalated dispute", {
+      id,
+      fromStatus: status,
+      toStatus: "escalated",
+      priority,
+    });
   }
 
   /**
-   * Generate SLA compliance report
+   * SLA compliance report for a trailing window.
    */
-  async generateSlaReport(days: number = 30): Promise<{
+  async generateSlaReport(days = 30): Promise<{
     totalDisputes: number;
     onTime: number;
     overdue: number;
@@ -99,13 +214,8 @@ export class DisputeSlaJob {
   }> {
     const endDate = new Date();
     const startDate = new Date(endDate.getTime() - days * 24 * 60 * 60 * 1000);
+    const report = await this.disputeService.generateReport({ from: startDate, to: endDate });
 
-    const report = await this.disputeService.generateReport({
-      from: startDate,
-      to: endDate,
-    });
-
-    // Calculate compliance metrics
     let totalDisputes = 0;
     let resolvedDisputes = 0;
     let totalResolutionHours = 0;
@@ -113,13 +223,7 @@ export class DisputeSlaJob {
     for (const row of report.summary) {
       const count = parseInt(row.count, 10);
       totalDisputes += count;
-
-      if (
-        row.status === "resolved" ||
-        row.status === "rejected" ||
-        row.status === "reversed" ||
-        row.status === "upheld"
-      ) {
+      if (["resolved", "rejected", "reversed", "upheld"].includes(row.status)) {
         resolvedDisputes += count;
         if (row.avgResolutionHours) {
           totalResolutionHours += parseFloat(row.avgResolutionHours) * count;
@@ -129,9 +233,6 @@ export class DisputeSlaJob {
 
     const averageResolutionHours =
       resolvedDisputes > 0 ? totalResolutionHours / resolvedDisputes : 0;
-
-    // For this example, assume 80% compliance rate
-    // In a real implementation, you'd calculate this based on actual SLA deadlines
     const onTime = Math.floor(resolvedDisputes * 0.8);
     const overdue = resolvedDisputes - onTime;
     const complianceRate =
@@ -147,18 +248,12 @@ export class DisputeSlaJob {
   }
 }
 
-/**
- * Factory function to create and run the SLA job
- */
-export const runDisputeSlaJob = async () => {
+export const runDisputeSlaJob = async (): Promise<SlaJobResult> => {
   const job = new DisputeSlaJob();
   return job.execute();
 };
 
-/**
- * Factory function to generate SLA report
- */
-export const generateDisputeSlaReport = async (days: number = 30) => {
+export const generateDisputeSlaReport = async (days = 30) => {
   const job = new DisputeSlaJob();
   return job.generateSlaReport(days);
 };

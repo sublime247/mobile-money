@@ -18,10 +18,56 @@ import (
 const readyTimeout = 2 * time.Second
 
 var (
-	eventsReceived  atomic.Uint64
-	eventsPublished atomic.Uint64
-	ingestLatency   = newHistogram(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5)
+	eventsReceived    atomic.Uint64
+	eventsPublished   atomic.Uint64
+	ingestLatency     = newHistogram(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5)
+	duplicatesSkipped = &labeledCounter{name: "ingest_duplicates_skipped_total", help: "Duplicate callback events skipped by idempotency cache", label: "provider"}
 )
+
+// labeledCounter is a tiny Prometheus counter vec for low-cardinality labels.
+type labeledCounter struct {
+	name  string
+	help  string
+	label string
+	mu    sync.Mutex
+	vals  map[string]uint64
+}
+
+func (c *labeledCounter) Inc(label string) {
+	c.mu.Lock()
+	if c.vals == nil {
+		c.vals = map[string]uint64{}
+	}
+	c.vals[label]++
+	c.mu.Unlock()
+}
+
+func (c *labeledCounter) write(w io.Writer) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	fmt.Fprintf(w, "# HELP %s %s\n# TYPE %s counter\n", c.name, c.help, c.name)
+	if len(c.vals) == 0 {
+		return
+	}
+	keys := make([]string, 0, len(c.vals))
+	for k := range c.vals {
+		keys = append(keys, k)
+	}
+	sortStrings(keys)
+	for _, k := range keys {
+		fmt.Fprintf(w, "%s{%s=\"%s\"} %d\n", c.name, c.label, k, c.vals[k])
+	}
+}
+
+func sortStrings(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && s[j] < s[j-1]; j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+var ingestDuplicatesSkippedTotal = duplicatesSkipped
 
 type histogram struct {
 	mu      sync.Mutex
@@ -72,6 +118,7 @@ func handlePrometheus(c *fasthttp.RequestCtx) {
 	c.SetContentType("text/plain; version=0.0.4")
 	writeMetric(c, "ingest_events_received_total", "counter", "Callback events received", eventsReceived.Load())
 	writeMetric(c, "ingest_events_published_total", "counter", "Callback events published", eventsPublished.Load())
+	ingestDuplicatesSkippedTotal.write(c)
 	ingestLatency.write(c, "ingest_latency_seconds", "Time spent handling an ingest request")
 	writeMetric(c, "go_goroutines", "gauge", "Number of goroutines", uint64(runtime.NumGoroutine()))
 	writeMetric(c, "go_memstats_alloc_bytes", "gauge", "Bytes of allocated heap objects", m.Alloc)

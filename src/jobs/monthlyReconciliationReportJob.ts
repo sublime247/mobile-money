@@ -1,8 +1,18 @@
+import fs from "fs";
+import path from "path";
+import { Writable } from "stream";
+import cron, { type ScheduledTask } from "node-cron";
 import { pool } from "../config/database";
 import { LedgerService } from "../services/ledgerService";
 import { EmailService } from "../services/email";
 import logger from "../utils/logger";
 import PDFDocument from "pdfkit";
+import {
+  buildMonthlyCustomerStatement,
+  CustomerStatementData,
+  StatementQueryExecutor,
+  streamCustomerStatementPDF,
+} from "../controllers/bankStatementController";
 
 const ledgerService = new LedgerService();
 const emailService = new EmailService();
@@ -223,4 +233,216 @@ export async function runMonthlyReconciliationReportJob() {
   } catch (err) {
     logger.error(err, "Monthly reconciliation report job failed");
   }
+}
+
+export interface MonthlyCustomerStatementJobOptions {
+  /** Statement year (defaults to previous calendar month's year). */
+  year?: number;
+  /** Statement 1-indexed month (defaults to previous calendar month). */
+  month?: number;
+  /** Account code in double-entry ledger (default: "2000" Customer Balances). */
+  accountCode?: string;
+  /** Statement currency code (default: "USD"). */
+  currency?: string;
+  /** Optional directory where streamed PDF statements are persisted on disk. */
+  outputDir?: string;
+  /** Optional sink factory for streaming PDFs (e.g. S3/disk/null sink). */
+  createOutputStream?: (statement: CustomerStatementData) => Writable;
+  /** Whether to send email notifications when customer email is available. */
+  sendEmails?: boolean;
+  /** Optional DB executor for dependency injection in tests. */
+  db?: StatementQueryExecutor;
+}
+
+export interface GeneratedCustomerStatementRecord {
+  customerId: string;
+  statementId: string;
+  verificationHash: string;
+  openingBalance: number;
+  closingBalance: number;
+  totalFees: number;
+  pageCount: number;
+  filePath?: string;
+}
+
+export interface MonthlyCustomerStatementJobResult {
+  period: { year: number; month: number };
+  processed: number;
+  succeeded: number;
+  failed: number;
+  statements: GeneratedCustomerStatementRecord[];
+}
+
+function createDiscardWritable(): Writable {
+  return new Writable({
+    write(_chunk, _encoding, callback) {
+      callback();
+    },
+  });
+}
+
+function resolveDefaultPreviousMonth(now: Date = new Date()): {
+  year: number;
+  month: number;
+} {
+  const year = now.getUTCMonth() === 0 ? now.getUTCFullYear() - 1 : now.getUTCFullYear();
+  const month = now.getUTCMonth() === 0 ? 12 : now.getUTCMonth();
+  return { year, month };
+}
+
+/**
+ * Scheduled job that generates branded monthly PDF customer statements strictly
+ * from the double-entry ledger, streaming each PDF via `pdfkit` without
+ * buffering entire reports in memory (#2634).
+ */
+export async function runMonthlyCustomerStatementJob(
+  options: MonthlyCustomerStatementJobOptions = {},
+): Promise<MonthlyCustomerStatementJobResult> {
+  const fallbackPeriod = resolveDefaultPreviousMonth();
+  const year = options.year ?? fallbackPeriod.year;
+  const month = options.month ?? fallbackPeriod.month;
+  const accountCode = options.accountCode ?? "2000";
+  const currency = options.currency ?? "USD";
+  const db = options.db ?? (pool as unknown as StatementQueryExecutor);
+  const sendEmails = options.sendEmails ?? false;
+
+  logger.info(
+    { year, month, accountCode, currency },
+    `Starting monthly customer statement job for ${month}/${year}`,
+  );
+
+  const result: MonthlyCustomerStatementJobResult = {
+    period: { year, month },
+    processed: 0,
+    succeeded: 0,
+    failed: 0,
+    statements: [],
+  };
+
+  if (options.outputDir) {
+    fs.mkdirSync(options.outputDir, { recursive: true });
+  }
+
+  const customersResult = await db.query(
+    `SELECT id, email, phone_number
+       FROM users
+      WHERE deleted_at IS NULL
+      ORDER BY created_at ASC`,
+  );
+
+  for (const row of customersResult.rows) {
+    const customerId = String(row.id);
+    const customerEmail =
+      typeof row.email === "string" && row.email.trim() ? row.email : undefined;
+    const customerName =
+      customerEmail ??
+      (typeof row.phone_number === "string" && row.phone_number.trim()
+        ? row.phone_number
+        : customerId);
+
+    result.processed += 1;
+
+    try {
+      const statement = await buildMonthlyCustomerStatement({
+        customerId,
+        year,
+        month,
+        accountCode,
+        currency,
+        customerName,
+        customerEmail,
+        db,
+      });
+
+      let filePath: string | undefined;
+      let outputStream: Writable;
+
+      if (options.createOutputStream) {
+        outputStream = options.createOutputStream(statement);
+      } else if (options.outputDir) {
+        const paddedMonth = String(month).padStart(2, "0");
+        filePath = path.join(
+          options.outputDir,
+          `statement-${customerId}-${year}-${paddedMonth}.pdf`,
+        );
+        outputStream = fs.createWriteStream(filePath);
+      } else {
+        outputStream = createDiscardWritable();
+      }
+
+      const { verificationHash, pageCount } = await streamCustomerStatementPDF(
+        statement,
+        outputStream,
+      );
+
+      if (sendEmails && customerEmail) {
+        await emailService.sendEmail({
+          to: customerEmail,
+          templateId:
+            process.env.SENDGRID_MONTHLY_STATEMENT_TEMPLATE_ID ||
+            "d-generic-monthly-statement",
+          dynamicTemplateData: {
+            month: new Date(Date.UTC(year, month - 1, 1)).toLocaleString(
+              "en-US",
+              { month: "long", timeZone: "UTC" },
+            ),
+            year,
+            customerName,
+            statementId: statement.statementId,
+            openingBalance: statement.summary.openingBalance.toFixed(2),
+            closingBalance: statement.summary.closingBalance.toFixed(2),
+            totalFees: statement.summary.totalFees.toFixed(2),
+            verificationHash,
+          },
+        });
+      }
+
+      result.succeeded += 1;
+      result.statements.push({
+        customerId,
+        statementId: statement.statementId,
+        verificationHash,
+        openingBalance: statement.summary.openingBalance,
+        closingBalance: statement.summary.closingBalance,
+        totalFees: statement.summary.totalFees,
+        pageCount,
+        filePath,
+      });
+
+      logger.info(
+        {
+          customerId,
+          statementId: statement.statementId,
+          verificationHash,
+          pageCount,
+        },
+        `Generated monthly PDF statement for customer ${customerId}`,
+      );
+    } catch (customerErr) {
+      result.failed += 1;
+      logger.error(
+        customerErr,
+        `Failed to generate monthly statement for customer ${customerId}`,
+      );
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Registers a cron schedule for the monthly customer statement job
+ * (defaults to 1st of every month at 01:00 UTC).
+ */
+export function scheduleMonthlyCustomerStatementJob(
+  cronExpression: string = process.env.MONTHLY_STATEMENT_CRON || "0 1 1 * *",
+  options: MonthlyCustomerStatementJobOptions = {},
+): ScheduledTask {
+  return cron.schedule(
+    cronExpression,
+    () => {
+      void runMonthlyCustomerStatementJob(options);
+    },
+    { timezone: "UTC" },
+  );
 }

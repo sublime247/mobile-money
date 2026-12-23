@@ -100,6 +100,13 @@ export interface DepositParams {
   provider?: string;
   /** Client domain */
   clientDomain?: string;
+  /**
+   * Idempotency key for this mutating request. If omitted, the SDK
+   * generates a UUID v4 automatically and reuses it across any automatic
+   * network retries of the same call, so a retried request that actually
+   * reached the server can be deduped instead of double-processed.
+   */
+  idempotencyKey?: string;
 }
 
 export interface DepositResult {

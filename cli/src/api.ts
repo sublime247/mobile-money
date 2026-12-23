@@ -182,6 +182,84 @@ export async function triggerReconcile(
   }
 }
 
+export interface AccountingDiscrepancy {
+  id: string;
+  reportId: string;
+  internalAccountCode?: string;
+  internalAccountName?: string;
+  externalAccountId?: string;
+  externalAccountName?: string;
+  type: string;
+  internalValue?: string;
+  externalValue?: string;
+  reviewStatus: string;
+  reviewNotes?: string;
+  reviewedBy?: string;
+  createdAt: string;
+}
+
+export interface AccountingReportSummary {
+  id: string;
+  provider: string;
+  connectionId: string;
+  reportDate: string;
+  status: string;
+}
+
+/**
+ * Fetch open (`pending`) discrepancies across the most recent accounting
+ * reconciliation reports. `reportLimit` bounds how many recent reports are
+ * scanned (newest first); each report's discrepancies are fetched in turn.
+ */
+export async function listOpenDiscrepancies(
+  reportLimit = 10,
+): Promise<{ report: AccountingReportSummary; discrepancy: AccountingDiscrepancy }[]> {
+  try {
+    const client = buildClient();
+    const { data: reportsRes } = await client.get<{
+      success: boolean;
+      data: AccountingReportSummary[];
+    }>("/api/accounting-reconciliation/reports", {
+      params: { limit: reportLimit },
+    });
+
+    const open: { report: AccountingReportSummary; discrepancy: AccountingDiscrepancy }[] = [];
+    for (const report of reportsRes.data) {
+      const { data: detailRes } = await client.get<{
+        success: boolean;
+        data: { report: AccountingReportSummary; discrepancies: AccountingDiscrepancy[] };
+      }>(`/api/accounting-reconciliation/reports/${report.id}`);
+      for (const discrepancy of detailRes.data.discrepancies) {
+        if (discrepancy.reviewStatus === "pending") {
+          open.push({ report, discrepancy });
+        }
+      }
+    }
+    return open;
+  } catch (err) {
+    throw new Error(extractMessage(err));
+  }
+}
+
+/**
+ * Resolve (approve or dismiss) a discrepancy. The backend only models a
+ * single terminal "resolved" state; approve/dismiss intent is recorded in
+ * the required review note rather than as a separate status.
+ */
+export async function resolveAccountingDiscrepancy(
+  id: string,
+  notes: string,
+): Promise<void> {
+  try {
+    await buildClient().patch(
+      `/api/accounting-reconciliation/discrepancies/${id}/resolve`,
+      { notes },
+    );
+  } catch (err) {
+    throw new Error(extractMessage(err));
+  }
+}
+
 export async function releaseEscrow(
   escrowId: string,
   signatures: { signerIndex: number; key: string }[],

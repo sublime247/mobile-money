@@ -2,7 +2,8 @@ import { createServer, Server } from "http";
 import type { Socket } from "net";
 import { WebSocket } from "ws";
 import jwt from "jsonwebtoken";
-import { WebSocketManager } from "../src/websocket";
+import { WebSocketManager, WS_CLOSE_CONNECTION_LIMIT } from "../src/websocket";
+import { register } from "../src/monitoring/metrics";
 
 const TEST_SECRET = "test-jwt-secret";
 const TEST_PORT = 9877;
@@ -288,5 +289,168 @@ describe("WebSocketManager", () => {
       await new Promise<void>((resolve) => setTimeout(resolve, 100));
       expect(manager.connectionCount).toBe(before);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Resource limits (#2670): per-user cap and heartbeat eviction
+// ---------------------------------------------------------------------------
+
+describe("WebSocketManager resource limits", () => {
+  const LIMIT_PORT = 9878;
+  const limitUrl = `ws://localhost:${LIMIT_PORT}`;
+  let manager: WebSocketManager;
+  let httpServer: Server;
+  const sockets = new Set<Socket>();
+  const open: WebSocket[] = [];
+
+  async function connect(
+    userId: string,
+    options: { autoPong?: boolean } = {},
+  ): Promise<WebSocket> {
+    const ws = new WebSocket(
+      `${limitUrl}?token=${makeToken({ userId, email: `${userId}@t.com` })}`,
+      options,
+    );
+    open.push(ws);
+    await waitForMessage(ws); // connection.ack
+    return ws;
+  }
+
+  async function metricValue(
+    name: string,
+    labels: Record<string, string> = {},
+  ) {
+    const metric = await register.getSingleMetric(name)?.get();
+    const match = metric?.values.find((v) =>
+      Object.entries(labels).every(([k, val]) => v.labels[k] === val),
+    );
+    return match?.value ?? 0;
+  }
+
+  beforeAll((done) => {
+    process.env.JWT_SECRET = TEST_SECRET;
+    httpServer = createServer();
+    httpServer.on("connection", (socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+    });
+    manager = new WebSocketManager(httpServer, {
+      maxConnectionsPerUser: 2,
+      heartbeatIntervalMs: 60_000, // driven manually via runHeartbeat()
+      pongTimeoutMs: 100,
+    });
+    httpServer.listen(LIMIT_PORT, done);
+  });
+
+  afterEach(async () => {
+    open.splice(0).forEach((ws) => ws.terminate());
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  });
+
+  afterAll(async () => {
+    await manager.close();
+    sockets.forEach((socket) => socket.destroy());
+    await new Promise((resolve) => httpServer.close(resolve));
+  }, 15_000);
+
+  it("defaults to 5 sockets per user, 30s ping interval and 10s pong timeout", () => {
+    const defaults = new WebSocketManager(createServer()) as unknown as {
+      maxConnectionsPerUser: number;
+      heartbeatIntervalMs: number;
+      pongTimeoutMs: number;
+      close: () => Promise<void>;
+    };
+    expect(defaults.maxConnectionsPerUser).toBe(5);
+    expect(defaults.heartbeatIntervalMs).toBe(30_000);
+    expect(defaults.pongTimeoutMs).toBe(10_000);
+    return defaults.close();
+  });
+
+  it("rejects a connection once the user reaches the per-user cap", async () => {
+    const rejectedBefore = await metricValue(
+      "websocket_connection_events_total",
+      { event: "rejected_user_cap" },
+    );
+    await connect("cap-user");
+    await connect("cap-user");
+    expect(manager.connectionCountForUser("cap-user")).toBe(2);
+
+    const third = new WebSocket(
+      `${limitUrl}?token=${makeToken({ userId: "cap-user", email: "c@t.com" })}`,
+    );
+    open.push(third);
+    const { code, reason } = await waitForClose(third);
+
+    expect(code).toBe(WS_CLOSE_CONNECTION_LIMIT);
+    expect(reason).toMatch(/too many connections/i);
+    expect(manager.connectionCountForUser("cap-user")).toBe(2);
+    expect(
+      await metricValue("websocket_connection_events_total", {
+        event: "rejected_user_cap",
+      }),
+    ).toBe(rejectedBefore + 1);
+  });
+
+  it("does not count other users' sockets against the cap", async () => {
+    await connect("cap-a");
+    await connect("cap-a");
+    const other = await connect("cap-b");
+    expect(other.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("frees a slot when one of the user's sockets disconnects", async () => {
+    const first = await connect("cap-free");
+    await connect("cap-free");
+    first.close();
+    await waitForClose(first);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const replacement = await connect("cap-free");
+    expect(replacement.readyState).toBe(WebSocket.OPEN);
+    expect(manager.connectionCountForUser("cap-free")).toBe(2);
+  });
+
+  it("terminates a socket that does not answer a ping within the pong timeout", async () => {
+    const evictedBefore = await metricValue(
+      "websocket_connection_events_total",
+      { event: "evicted_idle" },
+    );
+    const idle = await connect("idle-user", { autoPong: false });
+    const alive = await connect("alive-user");
+    const idleClosed = waitForClose(idle);
+
+    manager.runHeartbeat();
+    const { code } = await idleClosed;
+
+    expect(code).toBe(1006); // terminated without a close frame
+    expect(manager.connectionCountForUser("idle-user")).toBe(0);
+    expect(alive.readyState).toBe(WebSocket.OPEN);
+    expect(manager.connectionCountForUser("alive-user")).toBe(1);
+    expect(
+      await metricValue("websocket_connection_events_total", {
+        event: "evicted_idle",
+      }),
+    ).toBe(evictedBefore + 1);
+  });
+
+  it("keeps sockets that answer pings open across heartbeats", async () => {
+    const ws = await connect("pong-user");
+    manager.runHeartbeat();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    manager.runHeartbeat();
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    expect(ws.readyState).toBe(WebSocket.OPEN);
+    expect(manager.connectionCountForUser("pong-user")).toBe(1);
+  });
+
+  it("tracks open connections in the websocket_active_connections gauge", async () => {
+    const before = await metricValue("websocket_active_connections");
+    const ws = await connect("gauge-user");
+    expect(await metricValue("websocket_active_connections")).toBe(before + 1);
+    ws.close();
+    await waitForClose(ws);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(await metricValue("websocket_active_connections")).toBe(before);
   });
 });

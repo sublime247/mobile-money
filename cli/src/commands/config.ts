@@ -1,11 +1,29 @@
 import { Command } from "commander";
 import chalk from "chalk";
 import { getTelemetryEnabled, setTelemetryEnabled } from "../config";
+import {
+  formatValidationResult,
+  validateConfig,
+} from "../configValidate";
 
 export function registerConfigCommand(program: Command): void {
   const config = program
     .command("config")
     .description("Manage CLI configuration");
+
+  config
+    .command("validate")
+    .description(
+      "Validate backend .env against production-readiness rules, without starting the server",
+    )
+    .option("--env-path <path>", "Path to the .env file to validate")
+    .action((opts: { envPath?: string }) => {
+      const result = validateConfig({ envPath: opts.envPath });
+      console.log(formatValidationResult(result, process.env));
+      if (!result.ok) {
+        process.exitCode = 1;
+      }
+    });
 
   const telemetry = config
     .command("telemetry")

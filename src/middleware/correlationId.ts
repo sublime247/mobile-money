@@ -36,7 +36,11 @@ export function correlationIdMiddleware(
 
   const existingStore = requestContext.getStore();
   requestContext.run(
-    { trace_id: existingStore?.trace_id ?? correlationId, correlation_id: correlationId },
+    {
+      ...existingStore,
+      trace_id: existingStore?.trace_id ?? correlationId,
+      correlation_id: correlationId,
+    },
     () => next(),
   );
 }

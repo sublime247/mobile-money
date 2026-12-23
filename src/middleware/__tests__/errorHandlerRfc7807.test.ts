@@ -4,6 +4,7 @@
  */
 
 import { Request, Response, NextFunction } from "express";
+import { ZodError, z } from "zod";
 import { errorHandler, AppError, createError } from "../errorHandler";
 import { ERROR_CODES } from "../../constants/errorCodes";
 import { PROBLEM_CONTENT_TYPE } from "../../utils/problemDetails";
@@ -17,13 +18,15 @@ function makeReq(overrides: Partial<{
   path: string;
   originalUrl: string;
   requestId: string;
+  correlationId: string;
 }>): Request {
-  const { headers = {}, originalUrl = "/test", requestId } = overrides;
+  const { headers = {}, originalUrl = "/test", requestId, correlationId } = overrides;
   return {
     headers,
     originalUrl,
     get: (name: string) => headers[name.toLowerCase()] ?? undefined,
     requestId,
+    correlationId,
   } as unknown as Request;
 }
 
@@ -235,5 +238,147 @@ describe("createError", () => {
       { received: -10 },
     );
     expect(err.details).toEqual({ received: -10 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// correlationId field (issue #2675)
+// ---------------------------------------------------------------------------
+
+describe("errorHandler — correlationId field", () => {
+  it("includes correlationId in the RFC-7807 body from req.correlationId", () => {
+    const req = makeReq({
+      headers: { accept: PROBLEM_CONTENT_TYPE },
+      correlationId: "corr-xyz-1",
+    });
+    const res = makeRes();
+    const err = createError(ERROR_CODES.INVALID_INPUT, "bad request");
+
+    errorHandler(err, req, res, next);
+
+    expect(res._body.correlationId).toBe("corr-xyz-1");
+  });
+
+  it("includes correlationId in the legacy body too", () => {
+    const req = makeReq({ correlationId: "corr-xyz-2" });
+    const res = makeRes();
+    const err = createError(ERROR_CODES.NOT_FOUND, "missing");
+
+    errorHandler(err, req, res, next);
+
+    expect(res._body.correlationId).toBe("corr-xyz-2");
+  });
+
+  it("falls back to requestId when correlationId is absent", () => {
+    const req = makeReq({
+      headers: { accept: PROBLEM_CONTENT_TYPE },
+      requestId: "req-fallback",
+    });
+    (req as any).requestId = "req-fallback";
+    const res = makeRes();
+    const err = createError(ERROR_CODES.INVALID_INPUT, "bad request");
+
+    errorHandler(err, req, res, next);
+
+    expect(res._body.correlationId).toBe("req-fallback");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Backward-compatible `error` field on RFC-7807 responses (issue #2675)
+// ---------------------------------------------------------------------------
+
+describe("errorHandler — backward-compatible error field in problem+json", () => {
+  it("still includes a top-level `error` field alongside the RFC-7807 fields", () => {
+    const req = makeReq({ headers: { accept: PROBLEM_CONTENT_TYPE } });
+    const res = makeRes();
+    const err = createError(ERROR_CODES.CONFLICT, "duplicate request");
+
+    errorHandler(err, req, res, next);
+
+    expect(res._body.error).toBe("duplicate request");
+    expect(res._body).toHaveProperty("type");
+    expect(res._body).toHaveProperty("title");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// /v2/ routes default to problem+json regardless of Accept (issue #2675)
+// ---------------------------------------------------------------------------
+
+describe("errorHandler — /v2/ routes default to application/problem+json", () => {
+  it("returns a problem+json body for a /v2/ route with no Accept header", () => {
+    const req = makeReq({ originalUrl: "/v2/transactions/123" });
+    const res = makeRes();
+    const err = createError(ERROR_CODES.NOT_FOUND, "transaction missing");
+
+    errorHandler(err, req, res, next);
+
+    expect(res._contentType).toBe(PROBLEM_CONTENT_TYPE);
+    expect(res._body).toHaveProperty("type");
+    expect(res._body).toHaveProperty("title");
+    expect(res._body).toHaveProperty("status", 404);
+  });
+
+  it("still returns legacy format for a non-/v2/ route with no Accept header", () => {
+    const req = makeReq({ originalUrl: "/v1/transactions/123" });
+    const res = makeRes();
+    const err = createError(ERROR_CODES.NOT_FOUND, "transaction missing");
+
+    errorHandler(err, req, res, next);
+
+    expect(res.type).not.toHaveBeenCalled();
+    expect(res._body).toHaveProperty("code", ERROR_CODES.NOT_FOUND);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Zod validation issues mapped to an `errors` array (issue #2675)
+// ---------------------------------------------------------------------------
+
+describe("errorHandler — Zod validation issues", () => {
+  const schema = z.object({ amount: z.number().positive() });
+
+  function zodErrorFor(input: unknown): ZodError {
+    const result = schema.safeParse(input);
+    if (result.success) throw new Error("expected validation to fail");
+    return result.error;
+  }
+
+  it("maps ZodError issues to an `errors` array in the RFC-7807 body", () => {
+    const req = makeReq({ headers: { accept: PROBLEM_CONTENT_TYPE } });
+    const res = makeRes();
+    const zodErr = zodErrorFor({ amount: -5 });
+
+    errorHandler(zodErr as unknown as AppError, req, res, next);
+
+    expect(res._status).toBe(400);
+    expect(res._body.errors).toEqual([
+      expect.objectContaining({ field: "amount" }),
+    ]);
+  });
+
+  it("maps ZodError issues to an `errors` array in the legacy body too", () => {
+    const req = makeReq({});
+    const res = makeRes();
+    const zodErr = zodErrorFor({ amount: -5 });
+
+    errorHandler(zodErr as unknown as AppError, req, res, next);
+
+    expect(res._status).toBe(400);
+    expect(res._body.code).toBe(ERROR_CODES.INVALID_INPUT);
+    expect(res._body.errors).toEqual([
+      expect.objectContaining({ field: "amount" }),
+    ]);
+  });
+
+  it("reports a missing field's path as the `field` value", () => {
+    const req = makeReq({ headers: { accept: PROBLEM_CONTENT_TYPE } });
+    const res = makeRes();
+    const zodErr = zodErrorFor({});
+
+    errorHandler(zodErr as unknown as AppError, req, res, next);
+
+    expect(res._body.errors[0].field).toBe("amount");
   });
 });

@@ -7,9 +7,13 @@ import request from "supertest";
 import express, { Response as ExpressResponse } from "express";
 import {
   apiVersionMiddleware,
+  MAX_TRACKED_CLIENT_IDS,
+  matchDeprecatedPrefix,
+  setRouteDeprecationConfig,
   validateVersionMiddleware,
   VersionedRequest,
 } from "../src/middleware/apiVersion";
+import { register } from "../src/monitoring/metrics";
 
 describe("API Versioning", () => {
   let app: express.Application;
@@ -261,5 +265,145 @@ describe("API Versioning", () => {
         })
         .end(done);
     });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Deprecation / Sunset headers on deprecated route prefixes (#2672)
+// ---------------------------------------------------------------------------
+
+describe("API route deprecation headers", () => {
+  const SUNSET = new Date("2027-06-30T00:00:00Z");
+  const DOCS = "https://docs.example.com/migrate/v1-to-v2";
+  let app: express.Application;
+
+  async function hits(route: string, clientId: string): Promise<number> {
+    const metric = await register
+      .getSingleMetric("deprecated_route_hits_total")
+      ?.get();
+    return (
+      metric?.values.find(
+        (v) => v.labels.route === route && v.labels.client_id === clientId,
+      )?.value ?? 0
+    );
+  }
+
+  beforeEach(() => {
+    setRouteDeprecationConfig({
+      routePrefixes: ["/api/v1/transactions", "/api/v1/stats/"],
+      sunsetDate: SUNSET,
+      docsUrl: DOCS,
+    });
+    app = express();
+    app.use(apiVersionMiddleware);
+    const ok = (_req: express.Request, res: ExpressResponse) => {
+      res.json({ ok: true });
+    };
+    app.get("/api/v1/transactions", ok);
+    app.get("/api/v1/transactions/:id", ok);
+    app.get("/api/v1/transactions-export", ok);
+    app.get("/api/v1/stats/daily", ok);
+    app.get("/api/v1/disputes", ok);
+    app.get("/api/v2/transactions", ok);
+  });
+
+  afterAll(() => {
+    setRouteDeprecationConfig(null);
+  });
+
+  it.each([
+    "/api/v1/transactions",
+    "/api/v1/transactions/tx-1?x=1",
+    "/api/v1/stats/daily",
+  ])("attaches Deprecation, Sunset and Link rel=sunset on %s", async (path) => {
+    const res = await request(app).get(path).expect(200);
+    expect(res.headers["deprecation"]).toBe("true");
+    expect(res.headers["sunset"]).toBe("Wed, 30 Jun 2027 00:00:00 GMT");
+    expect(res.headers["link"]).toBe(`<${DOCS}>; rel="sunset"`);
+  });
+
+  it("uses an RFC 7231 HTTP-date for Sunset", async () => {
+    const res = await request(app).get("/api/v1/transactions").expect(200);
+    expect(res.headers["sunset"]).toMatch(
+      /^[A-Z][a-z]{2}, \d{2} [A-Z][a-z]{2} \d{4} \d{2}:\d{2}:\d{2} GMT$/,
+    );
+    expect(new Date(res.headers["sunset"]).getTime()).toBe(SUNSET.getTime());
+  });
+
+  it.each([
+    "/api/v2/transactions",
+    "/api/v1/disputes",
+    "/api/v1/transactions-export",
+  ])(
+    "does not attach deprecation headers on current route %s",
+    async (path) => {
+      const res = await request(app).get(path).expect(200);
+      expect(res.headers["deprecation"]).toBeUndefined();
+      expect(res.headers["sunset"]).toBeUndefined();
+      expect(res.headers["link"]).toBeUndefined();
+    },
+  );
+
+  it("attaches nothing when no prefixes are configured", async () => {
+    setRouteDeprecationConfig({
+      routePrefixes: [],
+      sunsetDate: SUNSET,
+      docsUrl: DOCS,
+    });
+    const res = await request(app).get("/api/v1/transactions").expect(200);
+    expect(res.headers["deprecation"]).toBeUndefined();
+  });
+
+  it("counts deprecated_route_hits_total by route and client id", async () => {
+    const before = await hits("/api/v1/transactions", "partner-a");
+    const anonBefore = await hits("/api/v1/transactions", "anonymous");
+
+    await request(app)
+      .get("/api/v1/transactions/tx-9")
+      .set("X-Client-Id", "partner-a")
+      .expect(200);
+    await request(app)
+      .get("/api/v1/transactions")
+      .set("X-Client-Id", "partner-a")
+      .expect(200);
+    await request(app).get("/api/v1/transactions").expect(200);
+    await request(app)
+      .get("/api/v2/transactions")
+      .set("X-Client-Id", "partner-a");
+
+    expect(await hits("/api/v1/transactions", "partner-a")).toBe(before + 2);
+    expect(await hits("/api/v1/transactions", "anonymous")).toBe(
+      anonBefore + 1,
+    );
+  });
+
+  it("bounds client_id label cardinality", async () => {
+    const otherBefore = await hits("/api/v1/stats", "other");
+    for (let i = 0; i < MAX_TRACKED_CLIENT_IDS; i++) {
+      await request(app)
+        .get("/api/v1/stats/daily")
+        .set("X-Client-Id", `c-${i}`);
+    }
+    await request(app)
+      .get("/api/v1/stats/daily")
+      .set("X-Client-Id", "one-too-many");
+    await request(app).get("/api/v1/stats/daily").set("X-Client-Id", "bad id!");
+
+    expect(await hits("/api/v1/stats", "other")).toBe(otherBefore + 1);
+    expect(await hits("/api/v1/stats", "invalid")).toBeGreaterThanOrEqual(1);
+    expect(await hits("/api/v1/stats", "one-too-many")).toBe(0);
+  });
+
+  it("matches prefixes only on path segment boundaries", () => {
+    const prefixes = ["/api/v1/transactions", "/api/v1/transactions/bulk"];
+    expect(matchDeprecatedPrefix("/api/v1/transactions", prefixes)).toBe(
+      "/api/v1/transactions",
+    );
+    expect(matchDeprecatedPrefix("/API/V1/Transactions/bulk/1", prefixes)).toBe(
+      "/api/v1/transactions/bulk",
+    );
+    expect(
+      matchDeprecatedPrefix("/api/v1/transactionsX", prefixes),
+    ).toBeUndefined();
   });
 });

@@ -20,7 +20,11 @@ import cors, { type CorsOptions } from "cors";
 import helmet, { type HelmetOptions } from "helmet";
 import type { Application, Request, Response, NextFunction } from "express";
 import { maintenanceModeMiddleware } from "../middleware/maintenanceMode";
-import { SEP24_INTERACTIVE_CSP_HASHES } from "../services/sep24InteractivePage";
+import {
+  buildInteractiveHelmetOptions as buildSharedInteractiveHelmetOptions,
+  createInteractiveSecurityHeadersMiddleware,
+  permissionsPolicyMiddleware,
+} from "../middleware/securityHeaders";
 
 /**
  * Parse the ALLOWED_ORIGINS environment variable into a frozen Set of exact
@@ -326,94 +330,23 @@ export const helmetOptions: HelmetOptions = {
 };
 
 /**
- * Wallet origins allowed to embed SEP-24 interactive views in an iframe,
- * from the comma-separated SEP24_FRAME_ANCESTORS env var
- * (e.g. "https://wallet.example.com,https://app.lobstr.co").
- */
-function getInteractiveFrameAncestors(): string[] {
-  const origins = (process.env.SEP24_FRAME_ANCESTORS ?? "")
-    .split(",")
-    .map((origin) => origin.trim())
-    .filter((origin) => /^https:\/\/[^\s'";,]+$/.test(origin));
-  return ["'self'", ...origins];
-}
-
-/**
  * Strict policy for the server-rendered SEP-24 interactive deposit/withdraw
  * views. Extends the global {@link helmetOptions} (HSTS, CORP, etc.) and
- * only relaxes what the views need: their own inline script/style blocks
- * (allowed by hash, never 'unsafe-inline') and framing by approved wallets.
+ * enforces per-request CSP nonces + template hashes (never 'unsafe-inline')
+ * and framing restricted to approved HTTPS wallet origins.
  */
 export function buildInteractiveHelmetOptions(): HelmetOptions {
-  return {
-    ...helmetOptions,
-    contentSecurityPolicy: {
-      useDefaults: false,
-      directives: {
-        defaultSrc: ["'none'"],
-        scriptSrc: ["'self'", ...SEP24_INTERACTIVE_CSP_HASHES.script],
-        scriptSrcAttr: ["'none'"],
-        styleSrc: ["'self'", ...SEP24_INTERACTIVE_CSP_HASHES.style],
-        styleSrcAttr: ["'none'"],
-        imgSrc: ["'self'", "data:"],
-        fontSrc: ["'self'"],
-        connectSrc: ["'self'"],
-        frameSrc: ["'none'"],
-        frameAncestors: getInteractiveFrameAncestors(),
-        objectSrc: ["'none'"],
-        baseUri: ["'self'"],
-        formAction: ["'self'"],
-      },
-    },
-    // Legacy fallback for browsers without CSP frame-ancestors support.
-    xFrameOptions: { action: "sameorigin" },
-    xContentTypeOptions: true,
-    referrerPolicy: { policy: "strict-origin-when-cross-origin" },
-    // Wallets open SEP-24 views as popups and rely on window.opener /
-    // postMessage, which COOP: same-origin would sever.
-    crossOriginOpenerPolicy: { policy: "unsafe-none" },
-  };
+  return buildSharedInteractiveHelmetOptions({
+    baseHelmetOptions: helmetOptions,
+  });
 }
 
-export const interactiveSecurityMiddleware = helmet(
-  buildInteractiveHelmetOptions(),
-);
+export const interactiveSecurityMiddleware =
+  createInteractiveSecurityHeadersMiddleware({
+    baseHelmetOptions: helmetOptions,
+  });
 
-/**
- * Standalone middleware that writes the Permissions-Policy response header.
- *
- * Helmet v7 removed permissionsPolicy from HelmetOptions, so this header must
- * be set manually. Every sensitive browser API is denied by default; fullscreen
- * is restricted to same-origin only. Add entries to the array below if your
- * application legitimately requires any of these features.
- *
- * Reference: https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Permissions-Policy
- */
-export function permissionsPolicyMiddleware(
-  _req: Request,
-  res: Response,
-  next: NextFunction,
-): void {
-  res.setHeader(
-    "Permissions-Policy",
-    [
-      "camera=()",
-      "microphone=()",
-      "geolocation=()",
-      "payment=()",
-      "usb=()",
-      "bluetooth=()",
-      "accelerometer=()",
-      "gyroscope=()",
-      "magnetometer=()",
-      "ambient-light-sensor=()",
-      "display-capture=()",
-      "picture-in-picture=()",
-      "fullscreen=(self)",
-    ].join(", "),
-  );
-  next();
-}
+export { permissionsPolicyMiddleware };
 
 /**
  * Middleware that sets the `Report-To` header required by the CSP `report-to`
